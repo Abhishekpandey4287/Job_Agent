@@ -1,7 +1,7 @@
 """Role track classification and dual-resume matching."""
 
 from enum import Enum
-from typing import List, Tuple
+from typing import Tuple
 
 from job_agent.matching.scorer import MatchScorer
 from job_agent.schemas import JobMatch, MasterResume, NormalizedJob
@@ -34,7 +34,6 @@ HYBRID_SIGNALS = [
 
 def classify_role_track(title: str, description: str) -> RoleTrack:
     text = f"{title} {description[:3000]}".lower()
-    title_lower = title.lower()
 
     android_hits = sum(1 for k in ANDROID_TITLE_KEYWORDS if k in text)
     backend_hits = sum(1 for k in BACKEND_TITLE_KEYWORDS if k in text)
@@ -49,15 +48,6 @@ def classify_role_track(title: str, description: str) -> RoleTrack:
     if backend_hits >= 1:
         return RoleTrack.BACKEND
     return RoleTrack.IRRELEVANT
-
-
-def is_job_relevant(job: NormalizedJob) -> Tuple[bool, RoleTrack, str]:
-    track = classify_role_track(job.title, job.description)
-    if track == RoleTrack.IRRELEVANT:
-        return False, track, "No Android/Backend/Hybrid relevance"
-    if job.location_tier == 0:
-        return False, track, "Location not eligible (Mumbai/India/Remote-India)"
-    return True, track, f"Relevant {track.value} role"
 
 
 def score_job(

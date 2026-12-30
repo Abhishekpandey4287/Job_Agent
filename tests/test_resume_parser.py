@@ -1,5 +1,6 @@
 """Test resume parsing."""
 
+
 import json
 from pathlib import Path
 
@@ -21,10 +22,11 @@ def test_load_master_resume(master_resume_path):
     parser = ResumeParser(json_path=master_resume_path)
     resume = parser.load()
     assert isinstance(resume, MasterResume)
-    assert resume.contact.name == "Abhishek Pandey"
-    assert resume.contact.email == "abhishekvpandeyxyz@gmail.com"
-    assert len(resume.experience) >= 2
-    assert len(resume.projects) >= 1
+    source = json.loads(Path(master_resume_path).read_text(encoding="utf-8"))
+    assert resume.contact.name == source["contact"]["name"]
+    assert resume.contact.email == source["contact"]["email"]
+    assert len(resume.experience) == len(source["experience"])
+    assert len(resume.projects) == len(source["projects"])
 
 
 def test_get_all_skills(master_resume_path):

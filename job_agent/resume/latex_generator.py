@@ -136,6 +136,7 @@ def _emphasize_keywords(template: str, keywords: list[str]) -> str:
     if end == -1:
         end = len(template)
     body = template[start:end]
+    bold = r"\bn" if r"\newcommand{\bn}" in template else r"\textbf"
     ranked = sorted(
         {k.strip() for k in keywords if k and len(k.strip()) >= 3},
         key=len,
@@ -146,7 +147,7 @@ def _emphasize_keywords(template: str, keywords: list[str]) -> str:
         if kw.lower() in skip:
             continue
         pattern = re.compile(
-            r"(?<!\\bn{)\b(" + re.escape(kw) + r")\b",
+            r"(?<!\\bn{)(?<!\\textbf{)\b(" + re.escape(kw) + r")\b",
             re.IGNORECASE,
         )
         count = 0
@@ -156,7 +157,7 @@ def _emphasize_keywords(template: str, keywords: list[str]) -> str:
             count += 1
             if count > 3:
                 return match.group(0)
-            return "\\bn{" + match.group(1) + "}"
+            return bold + "{" + match.group(1) + "}"
 
         body = pattern.sub(_wrap, body)
     return template[:start] + body + template[end:]
@@ -174,7 +175,8 @@ def _is_locked_pdflatex_template(template: str) -> bool:
         "RESUME TEMPLATE -- ABHISHEK PANDEY" in head
         or (
             "\\documentclass[11pt, letterpaper]{article}" in head
-            and "top=0.30in" in head
+            and "letterpaper" in head
+            and re.search(r"top=0\.\d+in", head) is not None
             and "\\input{glyphtounicode}" in head
             and "\\ifPDFTeX" not in head
         )
@@ -213,6 +215,9 @@ def _skills_to_latex(skills: dict, *, with_colon: bool = True) -> str:
 
 
 def _inject_skills(template: str, skills: dict) -> str:
+    # Custom layouts may not define the template's skill macro and color.
+    if r"\newcommand{\sk}" not in template or "{BodyTx}" not in template:
+        return template
     skills_block = _skills_to_latex(
         skills, with_colon=_skills_use_colon_labels(template)
     )
@@ -374,15 +379,6 @@ class LatexGenerator:
         return tex_path, compiled_pdf
 
 
-    def generate_master_copy(self, output_dir: Path) -> tuple[Path, Path | None]:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        settings = get_settings()
-        tex_path = output_dir / "Abhishek_Pandey_Android_Engineer_Master.tex"
-        pdf_path = output_dir / "Abhishek_Pandey_Android_Engineer_Master.pdf"
-        shutil.copy(self.master_path, tex_path)
-        compiled = self._compile_pdf(tex_path, pdf_path) if settings.compile_pdf else None
-        return tex_path, compiled
-
     def _fit_to_max_pages(
         self,
         tex_content: str,
@@ -499,10 +495,12 @@ class LatexGenerator:
         if not exe:
             return None
         try:
+            # Never enable shell escape — uploaded/generated TeX is untrusted.
             subprocess.run(
                 [
                     exe,
                     "-interaction=nonstopmode",
+                    "-no-shell-escape",
                     "-output-directory",
                     str(tex_path.parent),
                     str(tex_path),

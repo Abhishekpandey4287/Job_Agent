@@ -1,13 +1,13 @@
 """Portal-specific job extractors for read-only browser discovery."""
 
 import re
-from datetime import datetime, timedelta
-from typing import List, Optional
+from typing import List
 from urllib.parse import quote_plus
 
 from job_agent.discovery.browser.brave_session import BraveSession
 from job_agent.logging_config import get_logger
-from job_agent.schemas import DateVerification, RawJob
+from job_agent.discovery.freshness import parse_relative_date
+from job_agent.schemas import RawJob
 
 logger = get_logger(__name__)
 
@@ -32,98 +32,6 @@ async def _safe_attr(page, selector: str, attr: str = "href") -> str:
     return ""
 
 
-def _parse_relative_date(text: str) -> tuple[Optional[datetime], DateVerification]:
-    text = text.lower().strip()
-    now = datetime.utcnow()
-    if "just now" in text or "today" in text or "hour" in text:
-        hours = 1
-        m = re.search(r"(\d+)\s*hour", text)
-        if m:
-            hours = int(m.group(1))
-        return now - timedelta(hours=hours), DateVerification.VERIFIED
-    m = re.search(r"(\d+)\s*day", text)
-    if m:
-        days = int(m.group(1))
-        return now - timedelta(days=days), DateVerification.VERIFIED
-    return None, DateVerification.UNKNOWN
-
-
-class LinkedInExtractor:
-    """Deprecated for job discovery — LinkedIn portal scraping is disabled.
-
-    Kept only as reference. Use scripts/run_referral_agent.py for referrals.
-    """
-
-    name = "linkedin"
-
-    async def search(self, session: BraveSession, query: str, location: str, max_results: int) -> List[RawJob]:
-        jobs: List[RawJob] = []
-        url = (
-            f"https://www.linkedin.com/jobs/search/"
-            f"?keywords={quote_plus(query)}&location={quote_plus(location)}"
-            f"&f_TPR=r86400&f_E=2,3,4"
-        )
-        await session.navigate(url, wait_ms=4000)
-
-        blocker = await session.detect_blocker()
-        if blocker:
-            logger.warning("linkedin_blocked", reason=blocker)
-            return jobs
-
-        page = session.page
-        cards = page.locator(".job-card-container, .jobs-search-results__list-item, li.jobs-search-results__list-item")
-        count = min(await cards.count(), max_results)
-
-        for i in range(count):
-            try:
-                card = cards.nth(i)
-                title = await _text_from(card, ".job-card-list__title, .base-search-card__title, a[data-tracking-control-name]")
-                company = await _text_from(card, ".job-card-container__company-name, .base-search-card__subtitle")
-                loc = await _text_from(card, ".job-card-container__metadata-item, .job-search-card__location")
-                link = await _href_from(card, "a[href*='/jobs/view/']")
-                date_text = await _text_from(card, "time, .job-search-card__listdate")
-
-                if not title or not link:
-                    continue
-
-                posted, verified = _parse_relative_date(date_text)
-
-                jobs.append(RawJob(
-                    source=self.name,
-                    source_job_id=_extract_id(link, r"jobs/view/(\d+)"),
-                    title=title,
-                    company=company or "Unknown",
-                    location=loc or location,
-                    job_url=link,
-                    application_url=link,
-                    date_posted=posted,
-                    date_posted_verified=verified,
-                    is_remote="remote" in (loc or "").lower(),
-                ))
-            except Exception as e:
-                logger.debug("linkedin_card_parse_error", index=i, error=str(e))
-
-        if jobs:
-            jobs = await self._enrich_descriptions(session, jobs[:min(len(jobs), 10)])
-        return jobs[:max_results]
-
-    async def _enrich_descriptions(self, session: BraveSession, jobs: List[RawJob]) -> List[RawJob]:
-        page = session.page
-        for job in jobs:
-            try:
-                await page.goto(job.job_url, wait_until="domcontentloaded", timeout=30000)
-                await page.wait_for_timeout(2000)
-                desc = await _safe_text(page, ".description__text, .show-more-less-html__markup, .jobs-description")
-                if desc:
-                    job.description = desc[:8000]
-                apply_link = await _safe_attr(page, "a.jobs-apply-button, a[data-tracking-control-name='public_jobs_apply-link-offsite']")
-                if apply_link:
-                    job.application_url = apply_link
-            except Exception:
-                pass
-        return jobs
-
-
 class IndeedExtractor:
     name = "indeed"
 
@@ -131,7 +39,7 @@ class IndeedExtractor:
         jobs: List[RawJob] = []
         url = (
             f"https://in.indeed.com/jobs"
-            f"?q={quote_plus(query)}&l={quote_plus(location)}&fromage=1&sort=date"
+            f"?q={quote_plus(query)}&l={quote_plus(location)}&fromage=3&sort=date"
         )
         await session.navigate(url, wait_ms=4000)
 
@@ -158,7 +66,7 @@ class IndeedExtractor:
                 if link and not link.startswith("http"):
                     link = f"https://in.indeed.com{link}"
 
-                posted, verified = _parse_relative_date(date_text)
+                posted, verified = parse_relative_date(date_text)
 
                 jobs.append(RawJob(
                     source=self.name,
@@ -184,7 +92,7 @@ class NaukriExtractor:
         jobs: List[RawJob] = []
         slug_query = quote_plus(query.replace(" ", "-").lower())
         slug_loc = quote_plus(location.replace(" ", "-").lower())
-        url = f"https://www.naukri.com/{slug_query}-jobs-in-{slug_loc}?freshness=1"
+        url = f"https://www.naukri.com/{slug_query}-jobs-in-{slug_loc}?freshness=3"
 
         await session.navigate(url, wait_ms=4000)
 
@@ -211,7 +119,7 @@ class NaukriExtractor:
                 if link and not link.startswith("http"):
                     link = f"https://www.naukri.com{link}"
 
-                posted, verified = _parse_relative_date(date_text)
+                posted, verified = parse_relative_date(date_text)
 
                 jobs.append(RawJob(
                     source=self.name,
@@ -506,89 +414,6 @@ class IimjobsExtractor:
         return jobs[:max_results]
 
 
-class ShineExtractor:
-    name = "shine"
-
-    async def search(self, session: BraveSession, query: str, location: str, max_results: int) -> List[RawJob]:
-        jobs: List[RawJob] = []
-        slug = _slugify(query)
-        loc_slug = _slugify(location)
-        # freshness=7 avoids empty 24h windows while still staying recent
-        url = f"https://www.shine.com/job-search/{slug}-jobs-in-{loc_slug}?freshness=7"
-        await session.navigate(url, wait_ms=5000)
-
-        blocker = await session.detect_blocker()
-        if blocker:
-            logger.warning("shine_blocked", reason=blocker)
-            return jobs
-
-        page = session.page
-        # Shine moved to CSS-module cards: jobCardNova_bigCard__*
-        cards = page.locator(
-            "[class*='jobCardNova_bigCard__'], .jdbigCard, "
-            "[itemprop='itemListElement'], a[href*='shine.com/jobs/']"
-        )
-        count = await cards.count()
-        seen: set[str] = set()
-
-        for i in range(min(count, max_results * 2)):
-            try:
-                card = cards.nth(i)
-                link = await _href_from(card, "a[href*='/jobs/']")
-                if not link:
-                    # Card itself may be the anchor
-                    tag = await card.evaluate("el => el.tagName")
-                    if tag == "A":
-                        link = (await card.get_attribute("href")) or ""
-                if not link or "/jobs/" not in link:
-                    meta = card.locator("meta[itemprop='url']").first
-                    if await meta.count() > 0:
-                        link = (await meta.get_attribute("content")) or ""
-                if not link or "/jobs/" not in link:
-                    continue
-                if not link.startswith("http"):
-                    link = f"https://www.shine.com{link}"
-                if link in seen:
-                    continue
-                seen.add(link)
-
-                title = await _text_from(
-                    card,
-                    "h3[itemprop='name'], [class*='bigCardTopTitleHeading'], h2, h3, a[href*='/jobs/']",
-                )
-                company = await _text_from(
-                    card,
-                    "[class*='bigCardTopTitleName'], [class*='jdTruncationCompany'], .companyname",
-                )
-                loc = await _text_from(
-                    card,
-                    "[class*='jobCardNova_bigCardCenterListLoc'], [class*='Location'], .loc",
-                )
-                if not title or len(title) < 3:
-                    # Derive from URL: /jobs/{title}/{company}/{id}
-                    parts = [p for p in link.rstrip("/").split("/") if p]
-                    if len(parts) >= 3:
-                        title = parts[-3].replace("-", " ").title()
-                        company = company or parts[-2].replace("-", " ").title()
-                if not title:
-                    continue
-
-                jobs.append(RawJob(
-                    source=self.name,
-                    source_job_id=_extract_id(link, r"/(\d+)/?$") or link,
-                    title=title.strip(),
-                    company=(company or "Unknown").strip(),
-                    location=(loc or location).strip(),
-                    job_url=link,
-                    application_url=link,
-                ))
-                if len(jobs) >= max_results:
-                    break
-            except Exception:
-                pass
-        return jobs[:max_results]
-
-
 class TimesJobsExtractor:
     name = "timesjobs"
 
@@ -661,7 +486,7 @@ class FounditExtractor:
         jobs: List[RawJob] = []
         url = (
             f"https://www.foundit.in/srp/results"
-            f"?query={quote_plus(query)}&locations={quote_plus(location)}&sort=2&freshness=7"
+            f"?query={quote_plus(query)}&locations={quote_plus(location)}&sort=2&freshness=3"
         )
         await session.navigate(url, wait_ms=5500)
 
@@ -717,7 +542,7 @@ class GlassdoorExtractor:
         url = (
             f"https://www.glassdoor.co.in/Job/jobs.htm"
             f"?sc.keyword={quote_plus(query)}&locT=C&locId=293959&locKeyword={quote_plus(location)}"
-            f"&fromAge=1&sortBy=date_desc"
+            f"&fromAge=3&sortBy=date_desc"
         )
         await session.navigate(url, wait_ms=5000)
 
@@ -765,7 +590,6 @@ PORTAL_EXTRACTORS = [
     CutshortExtractor(),
     HiristExtractor(),
     IimjobsExtractor(),
-    ShineExtractor(),
     TimesJobsExtractor(),
     FounditExtractor(),
     GlassdoorExtractor(),

@@ -1,8 +1,6 @@
 """SerpAPI Google Jobs search — internet-wide discovery."""
 
-from datetime import datetime
 from typing import List
-from urllib.parse import quote_plus
 
 import httpx
 
@@ -10,7 +8,8 @@ from job_agent.config import get_settings
 from job_agent.discovery.base import JobSourceAdapter
 from job_agent.discovery.keywords import matches_track
 from job_agent.logging_config import get_logger
-from job_agent.schemas import DateVerification, RawJob
+from job_agent.discovery.freshness import parse_relative_date
+from job_agent.schemas import RawJob
 
 logger = get_logger(__name__)
 
@@ -59,11 +58,8 @@ class SerpAPIJobsAdapter(JobSourceAdapter):
                 elif item.get("detected_extensions", {}).get("schedule_type"):
                     loc = location
 
-                posted = None
-                verified = DateVerification.UNKNOWN
-                ext = item.get("detected_extensions", {})
-                if ext.get("posted_at"):
-                    verified = DateVerification.ESTIMATED
+                ext = item.get("detected_extensions") or {}
+                posted, verified = parse_relative_date(ext.get("posted_at") or "")
 
                 apply_options = item.get("apply_options") or []
                 app_url = item.get("share_link", "")

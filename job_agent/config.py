@@ -75,28 +75,45 @@ class Settings(BaseSettings):
     log_dir: str = "./logs"
 
     # Search parameters
-    daily_search_time: str = "07:00"
+    # Canonical morning time (Asia/Kolkata). Local APScheduler + Compose MorningScheduler
+    # both target 07:45. Keep in sync with platform cron "0 45 7 * * *".
+    daily_search_time: str = "07:45"
     timezone: str = "Asia/Kolkata"
     max_jobs_per_search: int = 200
     top_jobs_count: int = 0  # 0 = no cap; Excel gets every job at/above priority score
     # Minimum match score to include a job in the Excel export
     top_jobs_priority_score: int = 70
     job_recency_hours: int = 24
+    # When True, undated jobs are dropped if any dated jobs exist in the 24h window;
+    # when False (legacy), fall back to all undated if none are dated.
+    drop_undated_when_dated_exist: bool = True
     resume_generation_threshold: int = 75
     # Also fetch JDs this far below the threshold — jobs with an empty JD score
     # low purely for lack of text and can clear the bar once enriched
     resume_enrich_score_margin: int = 15
     min_match_score: int = 0
 
+    # Preference filters (comma-separated where noted)
+    trusted_companies: str = ""  # optional exact employer names, comma-separated
+    excluded_companies: str = ""  # e.g. "Acme Staffing,BadCorp"
+    min_salary_lpa: float = 0.0  # 0 = no floor; best-effort parse of salary text
+    allowed_employment_types: str = ""  # empty = all; e.g. "FULL_TIME,CONTRACT"
+    blocked_seniority: str = ""  # e.g. "INTERN,JUNIOR"
+    # After APPLIED/REJECTED/INTERVIEW/OFFER, suppress same company+title for N days
+    company_cooldown_days: int = 90
+    # Also suppress exact previously-seen listings older than this many days (0 = forever)
+    seen_job_cooldown_days: int = 0
+
     # Internet-wide discovery expansion
     resume_profiles_dir: str = "./data/resume/profiles"
-    # false = do not search from any resume profile
-    profile_based_search: bool = True
-    active_profiles: str = ""  # empty = all folders under profiles/
+    # true = agents use only PROFILE_<ID>=true tracks; false = all profiles, ignore per-ID flags
+    # Runtime selection uses job_agent.profiles.profile_agent_flags(); this mirrors .env for tooling.
+    profile_based_agent: bool = True
+    active_profiles: str = ""  # legacy setting, superseded by PROFILE_BASED_AGENT
     search_query_variants_per_profile: int = 10
     max_pages_per_source: int = 5
     max_results_per_source: int = 200
-    max_job_age_days: int = 30
+    max_job_age_days: int = 3
     max_company_career_discovery: int = 50
     request_delay_seconds: float = 1.0
     source_delay_seconds: float = 2.0
@@ -166,24 +183,26 @@ class Settings(BaseSettings):
     # resume can spill onto page 2. Shrink and recompile until it fits.
     resume_max_pages: int = 1
 
-    # Brave browser discovery (read-only job collection)
+    # Brave browser discovery (read-only job collection) — local Mac only
     brave_browser_enabled: bool = True
     brave_executable: str = "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
     brave_user_data_dir: str = "~/Library/Application Support/BraveSoftware/Brave-Browser"
     brave_profile_directory: str = "Profile 2"  # "Switch" profile
     brave_cdp_url: str = ""  # Optional: connect to running Brave via CDP
     brave_headless: bool = False
-    brave_portals: str = "indeed,glassdoor,shine,wellfound,naukri"
+    brave_portals: str = "indeed,glassdoor,wellfound,naukri"
     # 0 = one browser tab per site, all of those sites at once.
     # Set a positive number to cap how many sites run together.
     browser_parallel_tabs: int = 0
     # When CAPTCHA appears: pause so YOU can solve it in Brave (0 = skip portal immediately)
     brave_captcha_wait_seconds: int = 120
 
-    # LinkedIn CDP scraping removed from job search. Use scripts/run_referral_agent.py
-    linkedin_outreach_enabled: bool = False
-    linkedin_outreach_threshold: int = 75
-    linkedin_max_contacts_per_job: int = 3
+    # Cloud browser (Docker browser-worker via Playwright connect). When enabled
+    # with BROWSER_WS_ENDPOINT, discovery/JD enrich use remote Chromium — no Brave/CDP.
+    cloud_browser_enabled: bool = False
+    browser_ws_endpoint: str = ""
+
+    # LinkedIn CDP outreach removed — use scripts/run_referral_agent.py
 
     @property
     def cors_origins_list(self) -> List[str]:
@@ -207,7 +226,12 @@ class Settings(BaseSettings):
 
     @property
     def brave_portals_list(self) -> List[str]:
-        return [p.strip() for p in self.brave_portals.split(",") if p.strip()]
+        # Shine was removed as a discovery source; ignore stale env entries.
+        return [
+            p.strip()
+            for p in self.brave_portals.split(",")
+            if p.strip() and p.strip().lower() != "shine"
+        ]
 
     @property
     def project_root(self) -> Path:

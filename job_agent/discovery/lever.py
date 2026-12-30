@@ -25,11 +25,12 @@ class LeverAdapter(JobSourceAdapter):
         if not companies:
             return []
 
+        per_company = max(3, max_results // max(len(companies), 1))
         jobs: List[RawJob] = []
+
         async with httpx.AsyncClient(timeout=25.0) as client:
             for company in companies:
-                if len(jobs) >= max_results:
-                    break
+                company_hits = 0
                 url = f"https://api.lever.co/v0/postings/{company}?mode=json"
                 try:
                     resp = await client.get(url)
@@ -40,6 +41,9 @@ class LeverAdapter(JobSourceAdapter):
                     continue
 
                 for item in postings:
+                    if company_hits >= per_company:
+                        break
+
                     title = item.get("text", "")
                     desc = item.get("descriptionPlain", "") or item.get("description", "")[:3000]
                     loc = item.get("categories", {}).get("location", "") or ""
@@ -53,7 +57,7 @@ class LeverAdapter(JobSourceAdapter):
                     created = item.get("createdAt")
                     if created:
                         try:
-                            posted = datetime.fromtimestamp(created / 1000)
+                            posted = datetime.utcfromtimestamp(created / 1000)
                             verified = DateVerification.VERIFIED
                         except (ValueError, TypeError, OSError):
                             pass
@@ -73,7 +77,6 @@ class LeverAdapter(JobSourceAdapter):
                         is_remote="remote" in loc.lower(),
                         raw_data=item,
                     ))
-                    if len(jobs) >= max_results:
-                        break
+                    company_hits += 1
 
-        return jobs
+        return jobs[:max_results]

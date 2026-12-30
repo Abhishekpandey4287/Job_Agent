@@ -1,7 +1,6 @@
 """Test LaTeX generation."""
 
 import re
-from pathlib import Path
 
 import pytest
 

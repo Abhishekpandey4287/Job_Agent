@@ -18,7 +18,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Tuple
 
 from job_agent.config import get_settings
 from job_agent.logging_config import get_logger
@@ -28,7 +28,6 @@ from job_agent.matching.skill_intelligence import (
     SkillAnalyzer,
 )
 from job_agent.schemas import (
-    ApplicationQuestion,
     JobMatch,
     MasterResume,
     TailoredResume,
@@ -271,15 +270,6 @@ def _build_endpoints() -> List[_Endpoint]:
                 )
 
     return endpoints
-
-
-def resolve_llm_client() -> Tuple[Optional[Any], str, str]:
-    """Return (primary_client, model, provider_name) for status display."""
-    endpoints = _build_endpoints()
-    if not endpoints:
-        return None, GEMINI_DEFAULT_MODEL, "none"
-    ep = endpoints[0]
-    return ep.client, ep.model, ep.provider
 
 
 class LLMService:
@@ -682,6 +672,8 @@ class LLMService:
         raise RuntimeError(str(last_error) if last_error else "All LLM providers failed")
 
     def _role_track(self, match: JobMatch) -> str:
+        if match.job.matched_profiles:
+            return match.job.matched_profiles[0].upper()
         return classify_role_track(match.job.title, match.job.description).value
 
     def _analyze_skills(self, resume: MasterResume, match: JobMatch):
@@ -748,7 +740,7 @@ Rules:
         # human-reviewed block per resume profile, and asking for a company-specific
         # one produced openings like "As a Software Engineer III at JPMorganChase",
         # which reads as a false claim of already working there.
-        prompt = f"""You are an expert resume writer selecting which Technical Skills to surface on Abhishek Pandey's resume for ONE specific job.
+        prompt = f"""You are an expert resume writer selecting which Technical Skills to surface on the candidate's resume for ONE specific job.
 
 {RESUME_INTELLIGENCE_RULES}
 
@@ -787,7 +779,7 @@ Return JSON only:
             final_skills = self._merge_llm_skills(tailored_skills, skills_to_add, analysis)
             keywords = list(dict.fromkeys(match.matching_skills + analysis.implied))
 
-            return TailoredResume(
+            draft = TailoredResume(
                 job_id=match.job.job_id,
                 company=match.job.company,
                 job_title=match.job.title,
@@ -799,9 +791,30 @@ Return JSON only:
                 certifications=resume.certifications,
                 keywords_used=keywords,
             )
+            return self._validate_tailored(resume, draft, analysis)
         except Exception as e:
             logger.error("llm_tailor_failed", error=str(e))
             return self._deterministic_tailor(resume, match, analysis, tailored_skills)
+
+    def _validate_tailored(self, resume: MasterResume, draft: TailoredResume, analysis) -> TailoredResume:
+        from job_agent.resume.fact_validator import validate_and_sanitize
+
+        result = validate_and_sanitize(
+            resume,
+            draft,
+            allow_implied=list(getattr(analysis, "implied", None) or []),
+        )
+        if result.stripped_skills:
+            logger.warning(
+                "resume_fact_stripped_skills",
+                count=len(result.stripped_skills),
+                samples=result.stripped_skills[:5],
+            )
+        if result.errors:
+            logger.error("resume_fact_validation_errors", errors=result.errors[:5])
+        if result.warnings:
+            logger.info("resume_fact_validation_warnings", warnings=result.warnings[:5])
+        return result.tailored
 
     def _merge_llm_skills(self, tailored_skills: dict, skills_to_add: List[str], analysis) -> dict:
         result = {cat: list(items) for cat, items in tailored_skills.items()}
@@ -842,7 +855,7 @@ Return JSON only:
 
         keywords = list(dict.fromkeys(match.matching_skills + analysis.implied))
 
-        return TailoredResume(
+        draft = TailoredResume(
             job_id=match.job.job_id,
             company=match.job.company,
             job_title=match.job.title,
@@ -854,6 +867,7 @@ Return JSON only:
             certifications=resume.certifications,
             keywords_used=keywords,
         )
+        return self._validate_tailored(resume, draft, analysis)
 
     async def generate_cover_letter(
         self, resume: MasterResume, match: JobMatch
@@ -874,10 +888,10 @@ Return JSON only:
         bullet_block = "\n".join(f"- {b}" for b in bullets) or "- (see resume)"
         jd_excerpt = (match.job.description or "").strip()[:1800] or "(title only — no JD body)"
 
-        prompt = f"""Write a professional job cover letter for Abhishek Pandey.
+        prompt = f"""Write a professional job cover letter for {resume.contact.name}.
 
 FORMAT (plain text only — no markdown, no **asterisks**, no bullet lists):
-Subject: Application for {{Job Title}} - Abhishek Pandey
+Subject: Application for {{Job Title}} - {resume.contact.name}
 
 Dear Hiring Team,
 
@@ -888,7 +902,7 @@ Dear Hiring Team,
 {{paragraph 3: 2 sentences — close politely; invite a conversation}}
 
 Sincerely,
-Abhishek Pandey
+{resume.contact.name}
 
 JOB
 - Title: {match.job.title}
@@ -896,16 +910,16 @@ JOB
 - JD excerpt: {jd_excerpt}
 
 CANDIDATE (truth only — do not invent)
-- Current: {(exp.title if exp else 'Engineer')} at {(exp.company if exp else 'Percipere')}
+- Current: {(exp.title + ' at ' + exp.company) if exp else 'Not supplied'}
 - Years: ~{resume.total_experience_years:.0f}
-- Skills to emphasize: {', '.join(skills) if skills else 'Kotlin, Android, REST APIs'}
+- Skills to emphasize: {', '.join(skills) if skills else 'Use documented achievements only'}
 - Real achievements you MAY reference:
 {bullet_block}
 - Do NOT claim: {', '.join(analysis.unsupported[:6]) if analysis.unsupported else 'skills not in background'}
 
 QUALITY RULES
 - 180–260 words total
-- Specific to {match.job.company} and "{match.job.title}" — not a generic Android letter
+- Specific to {match.job.company} and "{match.job.title}"
 - Never fabricate metrics, titles, companies, or years
 - Never write "experience in ," or empty skill lists
 - Output the letter only (start with Subject:)"""
@@ -938,7 +952,7 @@ QUALITY RULES
         # Ensure greeting / sign-off
         if "dear" not in text.lower():
             text = f"Dear Hiring Team,\n\n{text}"
-        name = (resume.contact.name if resume.contact else "Abhishek Pandey") or "Abhishek Pandey"
+        name = resume.contact.name or "Applicant"
         if name.lower() not in text.lower().split("\n")[-3:]:
             if not re.search(r"(sincerely|best regards|regards)\s*,?", text, re.I):
                 text = f"{text.rstrip()}\n\nSincerely,\n{name}"
@@ -969,7 +983,7 @@ QUALITY RULES
         analysis=None,
     ) -> str:
         """Strong deterministic letter when LLM is unavailable or weak."""
-        name = (resume.contact.name if resume.contact else "Abhishek Pandey") or "Abhishek Pandey"
+        name = resume.contact.name or "Applicant"
         title = (match.job.title or "the open role").strip()
         company = (match.job.company or "your company").strip()
         if company.lower() in ("unknown", ""):
@@ -984,18 +998,11 @@ QUALITY RULES
                 if s and s.strip() and s.strip() not in skills:
                     skills.append(s.strip())
         if not skills:
-            # Profile-aware defaults
-            text_blob = f"{resume.profile_summary} {title}".lower()
-            if any(k in text_blob for k in ("backend", "java", "spring")):
-                skills = ["Java", "Spring Boot", "REST APIs"]
-            else:
-                skills = ["Kotlin", "Android", "MVVM"]
-        skill_phrase = ", ".join(skills[:4])
+            skills = [skill for group in resume.technical_skills.values() for skill in group]
+        skill_phrase = ", ".join(skills[:4]) or "the work described in my resume"
 
         exp = resume.experience[0] if resume.experience else None
-        role_line = (
-            f"{exp.title} at {exp.company}" if exp else "Android & Full-Stack Engineer at Percipere"
-        )
+        role_line = f"{exp.title} at {exp.company}" if exp else ""
         highlight = ""
         if exp and exp.bullets:
             for b in exp.bullets:
@@ -1012,81 +1019,20 @@ QUALITY RULES
                 f"In my current work as {role_line}, I {highlight}. "
                 f"That background maps well to the {title} role, especially around {skill_phrase}."
             )
+        elif role_line:
+            para2 = f"My experience as {role_line} is relevant to the {title} position."
         else:
-            para2 = (
-                f"In my current work as {role_line}, I deliver production Android and "
-                f"backend features end-to-end. That background maps well to the {title} role, "
-                f"especially around {skill_phrase}."
-            )
+            para2 = f"My attached resume provides more detail about my background in {skill_phrase}."
 
         return (
             f"Subject: Application for {title} - {name}\n\n"
             f"Dear Hiring Team,\n\n"
             f"I am writing to apply for the {title} position at {company}. "
             f"I bring hands-on experience with {skill_phrase}, and I am excited about "
-            f"the chance to contribute to {company}'s engineering team.\n\n"
+            f"the chance to contribute to the team at {company}.\n\n"
             f"{para2}\n\n"
             f"I would welcome the opportunity to discuss how my experience can help "
             f"{company} ship reliable product. Thank you for your time and consideration.\n\n"
             f"Sincerely,\n"
             f"{name}\n"
         )
-
-    async def generate_application_answers(
-        self, resume: MasterResume, match: JobMatch, questions: List[str]
-    ) -> List[ApplicationQuestion]:
-        results = []
-        for q in questions:
-            answer = await self._answer_question(resume, match, q)
-            results.append(answer)
-        return results
-
-    async def _answer_question(
-        self, resume: MasterResume, match: JobMatch, question: str
-    ) -> ApplicationQuestion:
-        q_lower = question.lower()
-
-        factual_map = {
-            "years of experience": f"Approximately {resume.total_experience_years:.0f} years of professional software development experience, with focused Android development experience since 2022.",
-            "current location": resume.contact.location or "Mumbai, India",
-            "location": resume.contact.location or "Mumbai, India",
-            "email": resume.contact.email,
-            "phone": resume.contact.phone,
-            "name": resume.contact.name,
-            "android experience": "Android development experience since August 2022, including a Google Android Development Internship and current role as Android & Full-Stack Engineer at Percipere.",
-        }
-
-        for key, answer in factual_map.items():
-            if key in q_lower:
-                return ApplicationQuestion(question=question, answer=answer)
-
-        user_input_required = any(
-            k in q_lower for k in ["salary", "notice period", "work authorization", "relocation", "expected ctc"]
-        )
-        if user_input_required:
-            return ApplicationQuestion(
-                question=question, answer="USER_INPUT_REQUIRED", requires_user_input=True
-            )
-
-        if not self.available:
-            return ApplicationQuestion(question=question, answer="USER_INPUT_REQUIRED", requires_user_input=True)
-
-        prompt = f"""Answer this job application question based ONLY on the candidate's actual resume. Never fabricate.
-
-Question: {question}
-Role: {match.job.title} at {match.job.company}
-Resume summary: {resume.profile_summary}
-Experience: {resume.experience[0].title if resume.experience else 'N/A'} at {resume.experience[0].company if resume.experience else 'N/A'}
-
-If you cannot answer truthfully from the resume, respond with exactly: USER_INPUT_REQUIRED
-Keep answer concise (2-4 sentences)."""
-
-        try:
-            answer = await self._generate(prompt, max_tokens=250, temperature=0.3)
-            requires_input = answer == "USER_INPUT_REQUIRED"
-            return ApplicationQuestion(
-                question=question, answer=answer, requires_user_input=requires_input
-            )
-        except Exception as e:
-            logger.error("llm_answer_failed", error=str(e))
-            return ApplicationQuestion(question=question, answer="USER_INPUT_REQUIRED", requires_user_input=True)

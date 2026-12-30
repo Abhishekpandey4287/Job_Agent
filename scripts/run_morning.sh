@@ -49,7 +49,8 @@ fi
 
 echo "Terminal 2: .venv/bin/python3 scripts/run_full_search.py"
 echo "Resume agent: yes. Referral agent: no."
-"$PYTHON" "$ROOT/scripts/run_full_search.py" --with-resume --skip-referral
+# Include every valid resume profile for morning runs, overriding .env only here.
+PROFILE_BASED_AGENT=false "$PYTHON" "$ROOT/scripts/run_full_search.py" --with-resume --skip-referral
 status=$?
 echo "===== $(date '+%Y-%m-%d %H:%M:%S') finished (exit ${status}) ====="
 exit "$status"

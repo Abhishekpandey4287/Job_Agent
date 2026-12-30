@@ -1,134 +1,89 @@
-# AI-Powered Job Search & Application Agent
+# AI-Powered Job Search Agent
 
-Production-ready job search agent for Android/Mobile developer roles, tailored to your resume.
+Personal job-search toolkit for **any role you define with a resume profile** (India-focused by default). Discovers jobs, scores them against your resume profiles, tailors truthful resumes, and prepares referral outreach.
 
-## Features
+> **Status:** Solid for local / single-operator use. The Docker Compose platform is **not** production-ready for internet exposure until Compose E2E and strong secrets pass — see `docs/qa-vapt/10-final-release-readiness.md`.
 
-- **Multi-source job discovery** — Adzuna, JSearch (Indeed/LinkedIn), Remotive, Arbeitnow, Greenhouse
-- **Resume-aware matching** — Transparent 0–100 scoring across skills, experience, seniority, location
-- **Truthful resume tailoring** — LLM-powered customization that never fabricates experience
-- **LaTeX/PDF generation** — ATS-friendly resumes compilable in Overleaf
-- **Excel reports** — Daily `android_jobs_YYYY-MM-DD.xlsx` with clickable links
-- **Application tracker** — Full lifecycle from DISCOVERED → APPLIED → INTERVIEW → OFFER
-- **Daily automation** — Scheduled morning search with notifications
-- **Dashboard UI** — Review jobs, approve applications, download resumes
+## What it does
 
-## Brave Browser Discovery (Logged-In Portals)
+- **Multi-source discovery** — Public APIs (Adzuna, JSearch, Remotive, …), ATS boards (Greenhouse, Lever, Ashby, SmartRecruiters), optional browser portals
+- **Resume-aware matching** — Transparent 0–100 scoring (skills, experience, seniority, location)
+- **Truthful resume tailoring** — LLM reorders/rephrases only content from your master resume; fact validation blocks fabricated skills
+- **LaTeX/PDF generation** — ATS-friendly resumes
+- **Excel reports** — Daily `android_backend_jobs_YYYY-MM-DD.xlsx` with links
+- **Application tracker** — Status lifecycle for **manual** apply (no auto-submit to portals)
+- **Referral research** — Hunter.io / public web contacts (no LinkedIn login scraping)
+- **Daily automation** — Morning search at **07:45 Asia/Kolkata** (local launchd or Compose scheduler)
 
-The agent uses your **Brave "Switch" profile** (`Profile 2`) for read-only job discovery on logged-in portals: LinkedIn, Indeed, Naukri, Wellfound, Instahyre, Cutshort.
+## What it does *not* do
 
-**The browser is read-only** — it never clicks Apply/Submit, never modifies your profile, and never exports cookies or credentials.
+- **Does not auto-apply** — “Prepare to apply” marks status and opens the application URL; you submit on the portal
+- **Does not scrape LinkedIn via Brave CDP** — LinkedIn jobs are optional via Apify (`APIFY_LINKEDIN_ENABLED`); Brave portals are Indeed, Glassdoor, Wellfound, Naukri
+- **Does not bypass CAPTCHA / ToS** — blocked portals are skipped
 
-### Setup (one-time)
-
-Because Brave locks profiles when open, you must launch with remote debugging:
+## Canonical morning path
 
 ```bash
-# Step 1: Fully quit Brave (Cmd+Q — all windows)
-# Step 2: Launch Switch profile with debugging
-./scripts/start_brave_debug.sh
+# Morning run at 07:45 or manual invocation of this script uses all valid profiles
+./scripts/run_morning.sh
+# Direct invocation respects the profile switches in .env
+python scripts/run_full_search.py --with-resume --skip-referral
+```
 
-# Step 3: In another terminal, run discovery
-source .venv/bin/activate
+Also available:
+
+```bash
+python -m job_agent search          # same agent orchestrator as above
+python scripts/run_browser_discovery.py   # discovery with Brave CDP probe
+```
+
+## Brave Browser Discovery (optional, local Mac)
+
+Uses your Brave **Switch** profile (`Profile 2`) for **read-only** discovery on: Indeed, Glassdoor, Wellfound, Naukri.
+
+```bash
+./scripts/start_brave_debug.sh
 python scripts/run_browser_discovery.py
 ```
 
-Alternatively, set in `.env`:
-```
-BRAVE_CDP_URL=http://127.0.0.1:9222
-```
-
-### If Brave is already open
-
-You cannot attach to an existing Brave session without the debug flag. Either:
-1. **Quit Brave completely** (Cmd+Q) and relaunch via `start_brave_debug.sh`, OR
-2. Close only the Switch profile windows and run the script
-
-### What the browser collects
-
-- Job title, company, location, salary, posting date
-- Full job description
-- Direct application URL (never clicks it)
-- Skips CAPTCHA/MFA/OTP pages automatically
+Or set `BRAVE_CDP_URL=http://127.0.0.1:9222`. The browser never clicks Apply/Submit.
 
 ## Quick Start
 
-### 1. Install dependencies
-
 ```bash
-cd /Users/abhishekpandey/Downloads/job
-python -m venv .venv
-source .venv/bin/activate
+python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
+cp .env.example .env   # add Adzuna and/or RapidAPI keys; optional Gemini/Groq
+python scripts/run_full_search.py --with-resume --skip-referral
 ```
 
-### 2. Configure environment
+Output: `./output/YYYY-MM-DD/android_backend_jobs_YYYY-MM-DD.xlsx` plus resumes under `resumes/`.
+
+### Local API + legacy dashboard
 
 ```bash
-cp .env.example .env
-# Edit .env with your API keys (see below)
+python -m job_agent serve          # http://localhost:8000
+cd frontend && npm install && npm run dev   # http://localhost:5173
 ```
 
-**Minimum required for job search:**
-- `ADZUNA_APP_ID` + `ADZUNA_APP_KEY` — [developer.adzuna.com](https://developer.adzuna.com/) (free, India supported)
-- OR `RAPIDAPI_KEY` — [JSearch on RapidAPI](https://rapidapi.com/letscrape-6bRBa3QguO5/api/jsearch)
-
-**Optional but recommended:**
-- `GEMINI_API_KEY` — Gemini 3.8 Flash for match explanations, resume tailoring, cover letters
-- `SERPAPI_KEY` — Google Jobs search
-- `GREENHOUSE_BOARDS` — Comma-separated company slugs (e.g. `stripe,airbnb`)
-
-### 3. Run job search
+### Platform (Compose)
 
 ```bash
-python -m job_agent search
+cp .env.platform.example .env.platform   # rotate all secrets; set ENFORCE_STRONG_SECRETS=true for deploy
+docker compose --env-file .env.platform up --build
+# UI: http://localhost:5174
 ```
-
-Output appears in `./output/YYYY-MM-DD/`:
-```
-output/2026-09-02/
-  android_jobs_2026-09-02.xlsx
-  resumes/
-    company_name/
-      resume.tex
-      resume.pdf
-      cover_letter.txt
-```
-
-### 4. Start API + Dashboard
-
-```bash
-# Terminal 1: API server + daily scheduler
-python -m job_agent serve
-
-# Terminal 2: Dashboard
-cd frontend && npm install && npm run dev
-```
-
-Open http://localhost:5173
 
 ## Architecture
 
 ```
-Job Discovery (Adzuna, JSearch, Remotive, Arbeitnow, Greenhouse)
-    ↓
-Normalization & Deduplication
-    ↓
-Android/Mobile Relevance Filter
-    ↓
-Location Filter (Mumbai → India → Remote India-eligible)
-    ↓
-Recency Filter (24 hours)
-    ↓
-Match Scoring (deterministic + LLM enhancement)
-    ↓
-Resume Tailoring (LLM, truth-constrained)
-    ↓
-LaTeX/PDF Generation
-    ↓
-Excel Export + Database Persistence
-    ↓
-Dashboard + Notifications
+Discovery (APIs + ATS + optional browser)
+    → Normalize / dedupe / history + company cool-down
+    → Multi-profile match scoring
+    → Excel + top_matches.json + source_coverage.json
+    → Resume tailor (truth-validated) → LaTeX/PDF
+    → Optional referral agent (Hunter budget-aware)
+    → Tracker statuses (manual apply assist)
 ```
 
 ## Match Scoring
@@ -144,23 +99,51 @@ Dashboard + Notifications
 
 | Score | Category |
 |-------|----------|
-| 90–100 | Excellent Match |
-| 80–89 | Strong Match |
-| 70–79 | Good Match |
-| 60–69 | Moderate Match |
-| < 60 | Weak Match |
+| 90–100 | Excellent |
+| 80–89 | Strong |
+| 70–79 | Good |
+| 60–69 | Moderate |
+| < 60 | Weak |
 
-## Configuration
-
-All settings in `.env` or via dashboard `/api/config`:
+## Configuration (selected)
 
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `RESUME_GENERATION_THRESHOLD` | 75 | Min score to generate tailored resume |
-| `TOP_JOBS_COUNT` | 30 | Jobs in daily Excel report |
-| `JOB_RECENCY_HOURS` | 24 | Only jobs posted within this window |
-| `DAILY_SEARCH_TIME` | 07:00 | Morning search time (Asia/Kolkata) |
-| `REQUIRE_APPROVAL_BEFORE_APPLY` | true | Manual approval before applying |
+| `TOP_JOBS_COUNT` | 0 | Cap on Excel rows (`0` = no cap; use with priority score) |
+| `TOP_JOBS_PRIORITY_SCORE` | 70 | Min score to include in Excel |
+| `MAX_JOB_AGE_DAYS` | 3 | Only match jobs posted in the last 72 hours. Exclude missing and future dates. |
+| `JOB_RECENCY_HOURS` | 24 | Prefer jobs posted within this window |
+| `DAILY_SEARCH_TIME` | 07:45 | Morning search (Asia/Kolkata); Compose cron matches |
+| `COMPANY_COOLDOWN_DAYS` | 90 | Suppress re-listing after applied/rejected |
+| `REQUIRE_APPROVAL_BEFORE_APPLY` | true | Must approve before `APPLICATION_STARTED` |
+
+## Application workflow (manual)
+
+```
+DISCOVERED → MATCHED → RESUME_GENERATED → READY_TO_APPLY
+  → APPLICATION_STARTED (prepare checklist) → APPLIED → INTERVIEW / REJECTED / OFFER
+```
+
+Use **Prepare to apply** (opens URL + checklist). Mark **Applied** yourself after you submit on the portal.
+
+## Search by resume profile
+
+Create one numbered folder per role under `data/resume/profiles/`. For example,
+`1-AI/master.tex`, `2-Android/master.tex`, and `3-Backend/master.tex`. The next
+profile load creates missing `master_resume.json` and `profile.json` files.
+Lower numbers rank first among jobs that meet the score threshold.
+See the [profile guide](data/resume/profiles/README.md) for template and priority details.
+
+With `PROFILE_BASED_AGENT=true`, only explicitly enabled profiles participate.
+For example, `PROFILE_AI=true` and `PROFILE_ANDROID=false` enable AI and skip
+Android. Set `PROFILE_BASED_AGENT=false` to use every valid profile.
+The existing Excel filename stays the same for compatibility with downstream agents.
+
+Discovery filters unidentified employers, direct messaging links and common
+recruitment payment requests. This screening cannot verify every employer.
+Use `EXCLUDED_COMPANIES` for blocked names or set `TRUSTED_COMPANIES` to a
+comma-separated list of exact company names to restrict results further.
 
 ## Tests
 
@@ -168,35 +151,9 @@ All settings in `.env` or via dashboard `/api/config`:
 pytest tests/ -v
 ```
 
-## Resume Source of Truth
-
-Your master resume is at `data/resume/master_resume.json`, extracted from your PDF. The system will **never** invent experience, technologies, or achievements. Tailored resumes only reorder and rephrase existing content.
-
-## Application Workflow
-
-```
-DISCOVERED → ANALYZING → MATCHED → RESUME_GENERATED → READY_TO_APPLY
-    → APPLICATION_STARTED → APPLIED → REJECTED / INTERVIEW → OFFER
-```
-
-Applications require manual approval by default. Use the dashboard "Approve & Apply" button to review before submission.
-
-## API Endpoints
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/api/health` | Health check |
-| GET | `/api/dashboard/stats` | Dashboard statistics |
-| GET | `/api/jobs` | List jobs with filters |
-| GET | `/api/jobs/{id}` | Job details |
-| POST | `/api/pipeline/run` | Trigger job search |
-| POST | `/api/jobs/{id}/apply` | Approve & start application |
-| GET | `/api/resume/master` | View master resume |
-| GET | `/api/resume/download/{id}` | Download tailored resume |
-
 ## Security
 
-- No credentials in code — all via `.env`
-- `.env` is gitignored
-- No CAPTCHA bypass or ToS violations
-- Respects rate limits on all APIs
+- Secrets via `.env` / `.env.platform` (gitignored)
+- Worker agent IDs allowlisted; file paths hardened
+- No CAPTCHA bypass
+- Set `ENFORCE_STRONG_SECRETS=true` before any network-exposed deploy

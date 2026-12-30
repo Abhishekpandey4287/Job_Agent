@@ -27,7 +27,6 @@ DESC_SELECTORS: dict[str, str] = {
     "cutshort": ".job-description, [class*='description']",
     "hirist": ".job-description, .description, .jd-container",
     "iimjobs": ".job-description, .description",
-    "shine": ".job-description, .jobdescription, #jobDescription",
     "timesjobs": ".job-description, .jd-desc, .desc",
     "foundit": ".job-description, .jd-desc, #jobDescription",
     "glassdoor": "[data-test='description'], .jobDescriptionContent, #JobDescriptionContainer",
@@ -73,7 +72,17 @@ async def enrich_job_descriptions(
 
     enriched = 0
     try:
-        async with BraveSession() as session:
+        from job_agent.discovery.browser.cloud_session import (
+            CloudBrowserSession,
+            cloud_browser_configured,
+        )
+
+        session_cm = (
+            CloudBrowserSession()
+            if cloud_browser_configured()
+            else BraveSession()
+        )
+        async with session_cm as session:
             for job in targets:
                 try:
                     ok = await _enrich_one(session, job)

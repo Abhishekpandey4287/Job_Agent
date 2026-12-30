@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Sequence, Set
+from itertools import zip_longest
+from typing import List, Sequence, Set
 
 from job_agent.profiles import ResumeProfile
 from job_agent.schemas import MasterResume
 
 # Synonym expansions for common roles (kept small and focused)
 ROLE_SYNONYMS: dict[str, List[str]] = {
+    "ai": [
+        "AI Engineer", "Artificial Intelligence Engineer", "Machine Learning Engineer",
+        "Generative AI Engineer", "ML Engineer", "LLM Engineer", "AI Developer",
+    ],
     "android": [
         "Android Developer",
         "Android Engineer",
@@ -94,18 +99,17 @@ def _skill_tokens(resume: MasterResume) -> List[str]:
     return out
 
 
-def _title_seeds(profile: ResumeProfile) -> List[str]:
-    seeds: List[str] = list(profile.title_hints)
-    for exp in profile.resume.experience or []:
-        if exp.title:
-            seeds.append(exp.title)
-    # Profile-id synonyms
-    seeds.extend(ROLE_SYNONYMS.get(profile.id, []))
-    # Generic from label
-    if profile.label and profile.label.lower() not in {s.lower() for s in seeds}:
-        seeds.append(f"{profile.label} Developer")
-        seeds.append(f"{profile.label} Engineer")
-    return seeds
+def default_title_hints(profile_id: str, label: str) -> list[str]:
+    if profile_id in ROLE_SYNONYMS:
+        return list(ROLE_SYNONYMS[profile_id])
+    if re.search(r"\b(engineer|developer|analyst|manager|scientist|designer|architect|specialist)$", label, re.I):
+        return [label]
+    return [f"{label} Engineer", f"{label} Developer", label]
+
+
+def _title_seeds(profile: ResumeProfile) -> list[str]:
+    # Previous jobs can belong to disabled career tracks.
+    return [*profile.title_hints, *default_title_hints(profile.id, profile.label)]
 
 
 def _tech_queries(profile: ResumeProfile, skills: Sequence[str]) -> List[str]:
@@ -194,16 +198,21 @@ def generate_all_queries(
     max_variants_per_profile: int = 10,
 ) -> List[str]:
     """Union of queries across all active profiles (deduped)."""
-    seen: Set[str] = set()
-    out: List[str] = []
-    for profile in profiles:
-        for q in generate_queries_for_profile(profile, max_variants=max_variants_per_profile):
-            key = q.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(q)
-    return out
+    groups = [
+        generate_queries_for_profile(p, max_variants=max_variants_per_profile)
+        for p in sorted(profiles, key=lambda p: p.priority)
+    ]
+    return _interleave(groups)
+
+
+def _interleave(groups: list[list[str]]) -> list[str]:
+    """Give each profile a turn before capped sources take more variants."""
+    queries: dict[str, str] = {}
+    for batch in zip_longest(*groups):
+        for query in batch:
+            if query:
+                queries.setdefault(query.lower(), query)
+    return list(queries.values())
 
 
 def generate_web_search_queries(
@@ -212,7 +221,7 @@ def generate_web_search_queries(
     max_per_profile: int = 8,
 ) -> List[str]:
     """Search-engine style queries including ATS and Naukri site: filters."""
-    queries: List[str] = []
+    groups = []
     ats_sites = [
         "site:boards.greenhouse.io",
         "site:jobs.lever.co",
@@ -221,7 +230,8 @@ def generate_web_search_queries(
         "site:myworkdayjobs.com",
         "site:naukri.com",
     ]
-    for profile in profiles:
+    for profile in sorted(profiles, key=lambda p: p.priority):
+        queries = []
         base = generate_queries_for_profile(profile, max_variants=max_per_profile)
         for q in base[:5]:
             queries.append(f'"{q}" jobs India')
@@ -230,13 +240,5 @@ def generate_web_search_queries(
         role = base[0] if base else profile.label
         for site in ats_sites[:4]:
             queries.append(f'{site} "{role}"')
-    # Dedup
-    seen: Set[str] = set()
-    out: List[str] = []
-    for q in queries:
-        key = q.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(q)
-    return out
+        groups.append(queries)
+    return _interleave(groups)

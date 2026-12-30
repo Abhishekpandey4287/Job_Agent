@@ -2,10 +2,9 @@
 
 import re
 from datetime import datetime, timedelta
-from typing import List, Optional, Set
+from typing import List, Set
 from urllib.parse import urlparse
 
-from job_agent.config import get_settings
 from job_agent.database.repository import generate_job_id
 from job_agent.logging_config import get_logger
 from job_agent.schemas import DateVerification, NormalizedJob, RawJob, SeniorityLevel
@@ -32,12 +31,6 @@ INDIA_LOCATIONS = [
     "noida", "gurgaon", "gurugram", "chennai", "kolkata", "ahmedabad",
     "remote india",
 ]
-
-INDIA_EXCLUDE_REMOTE = [
-    "us only", "usa only", "eu only", "europe only", "uk only",
-    "united states only", "canada only",
-]
-
 
 def normalize_job(raw: RawJob) -> NormalizedJob:
     job_id = generate_job_id(raw.company, raw.title, raw.job_url, raw.source_job_id)
@@ -71,28 +64,33 @@ def normalize_job(raw: RawJob) -> NormalizedJob:
 
 
 def classify_location(raw: RawJob) -> int:
+    from job_agent.discovery.india_eligibility import (
+        is_india_location,
+        remote_open_to_india,
+    )
+
     loc = raw.location.lower()
     desc = raw.description.lower()
     combined = f"{loc} {desc}"
 
     if any(m in combined for m in MUMBAI_LOCATIONS):
         return 1
-    if any(i in combined for i in INDIA_LOCATIONS):
+    if any(i in combined for i in INDIA_LOCATIONS) or is_india_location(raw.location, raw.description):
         return 2
     if raw.is_remote:
         if raw.remote_india_eligible is True:
             return 3
         if raw.remote_india_eligible is False:
             return 0
-        if _remote_india_eligible(combined):
+        if remote_open_to_india(
+            location=raw.location,
+            description=raw.description,
+            title=raw.title,
+            require_explicit_remote_signal=True,
+            is_remote=True,
+        ):
             return 3
     return 0
-
-
-def _remote_india_eligible(text: str) -> bool:
-    if any(ex in text for ex in INDIA_EXCLUDE_REMOTE):
-        return "india" in text or "worldwide" in text or "anywhere" in text
-    return any(s in text for s in ["worldwide", "anywhere", "global", "india eligible", "remote - india"])
 
 
 def is_android_relevant(title: str, description: str) -> tuple[bool, str]:
@@ -137,7 +135,18 @@ def detect_seniority(title: str, description: str) -> SeniorityLevel:
     return SeniorityLevel.MID
 
 
-def filter_by_recency(jobs: List[NormalizedJob], hours: int = 24) -> List[NormalizedJob]:
+def filter_by_recency(
+    jobs: List[NormalizedJob],
+    hours: int = 24,
+    *,
+    drop_undated_when_dated_exist: bool = True,
+) -> List[NormalizedJob]:
+    """Keep jobs posted within ``hours``.
+
+    If any dated jobs fall in the window, undated jobs are dropped by default
+    (avoids flooding Excel with stale undated listings). If *no* dated jobs
+    exist, undated jobs are kept so discovery is not empty.
+    """
     cutoff = datetime.utcnow() - timedelta(hours=hours)
     dated = []
     undated = []
@@ -149,12 +158,18 @@ def filter_by_recency(jobs: List[NormalizedJob], hours: int = 24) -> List[Normal
         if posted >= cutoff:
             dated.append(job)
     if dated:
+        if drop_undated_when_dated_exist and undated:
+            logger.info("recency_dropped_undated", dated=len(dated), undated=len(undated))
         return dated
     logger.warning("recency_no_dated_jobs", undated=len(undated))
     return undated
 
 
 def filter_relevant_jobs(jobs: List[NormalizedJob]) -> List[NormalizedJob]:
+    """Legacy Android-only gate. Prefer multi-profile scoring in DiscoveryAgent.
+
+    Kept for tests and any remaining DailyPipeline compatibility shims.
+    """
     return [j for j in jobs if j.is_android_relevant and j.location_tier > 0]
 
 

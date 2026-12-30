@@ -115,10 +115,6 @@ def public_browser_extractors() -> list:
     return [by_name[name] for name in ordered if name in by_name and name in PUBLIC_BROWSER_SITES]
 
 
-def build_api_adapters() -> List[JobSourceAdapter]:
-    return [cls() for cls in API_WEBSITES]
-
-
 def build_ats_adapters() -> List[JobSourceAdapter]:
     return [cls() for cls in ATS_WEBSITES]
 
@@ -161,12 +157,12 @@ def _api_collector(adapter: JobSourceAdapter) -> Callable[[SearchContext], objec
             ctx.stats.record_disabled(adapter.name, "disabled or missing key")
             print(f"  [{adapter.name}] DISABLED")
             return []
-        queries = ctx.queries[:8] or ["Android", "Backend", "Java"]
+        queries = ctx.queries[:max(4, len(ctx.profiles))]
         delay = float(getattr(ctx.settings, "request_delay_seconds", 1) or 0.5)
         cap = min(ctx.max_per_source, 100)
         collected: List[RawJob] = []
         try:
-            for query in queries[:4]:
+            for query in queries:
                 jobs = await adapter.search(query, "Remote", cap)
                 collected.extend(jobs)
                 await asyncio.sleep(delay)
@@ -187,7 +183,9 @@ def _ats_collector(adapter: JobSourceAdapter) -> Callable[[SearchContext], objec
             ctx.stats.record_disabled(adapter.name, "not configured / empty boards")
             return []
         try:
-            jobs = await adapter.search("*", "India", min(80, ctx.max_per_source))
+            # Visit every configured board; adapters fair-share across slugs.
+            cap = max(ctx.max_per_source, 200)
+            jobs = await adapter.search("*", "India", cap)
             ctx.stats.record_success(adapter.name, len(jobs))
             print(f"  [{adapter.name}] {len(jobs)} jobs")
             return jobs
@@ -202,19 +200,43 @@ def _ats_collector(adapter: JobSourceAdapter) -> Callable[[SearchContext], objec
 
 async def _collect_browser(ctx: SearchContext) -> List[RawJob]:
     from job_agent.discovery.brave_browser import DEFAULT_SEARCH_MATRIX, BraveBrowserAdapter
+    from job_agent.discovery.browser.cloud_session import cloud_browser_configured
+    from job_agent.discovery.cloud_browser import CloudBrowserAdapter
     from job_agent.discovery.public_browser import PUBLIC_SEARCH_MATRIX, PublicBrowserAdapter
 
     settings = ctx.settings
+    focused = [
+        (q, loc)
+        for q in ctx.queries[:max(5, len(ctx.profiles))]
+        for loc in ctx.locations[:3]
+    ]
+    matrix = focused or DEFAULT_SEARCH_MATRIX
+
+    # Cloud path first: Playwright connect to browser-worker (no Brave/CDP).
+    if cloud_browser_configured():
+        try:
+            cloud = CloudBrowserAdapter()
+            jobs, errs, portal_counts, blocked = await cloud.search_batch(
+                search_matrix=matrix,
+                max_per_combo=30,
+            )
+            ctx.errors.extend(errs)
+            ctx.stats.merge_portal_counts(portal_counts, blocked)
+            ctx.public_browser_used = len(jobs) > 0
+            print(f"  Cloud browser jobs: {len(jobs)}")
+            return jobs
+        except Exception as e:
+            ctx.errors.append(f"cloud_browser: {e}")
+            ctx.stats.record_blocked("cloud_browser", str(e)[:100])
+            print(f"  Cloud browser FAILED: {e}")
+            # Fall through to Brave/public only if cloud is not the intended mode.
+            if not getattr(settings, "brave_browser_enabled", False):
+                return []
+
     if settings.brave_browser_enabled and ctx.cdp_url:
         try:
             settings.brave_cdp_url = ctx.cdp_url
             brave = BraveBrowserAdapter()
-            focused = [
-                (q, loc)
-                for q in ctx.queries[:5]
-                for loc in ctx.locations[:3]
-            ]
-            matrix = focused or DEFAULT_SEARCH_MATRIX
             jobs, errs, portal_counts, blocked = await brave.search_batch(
                 search_matrix=matrix,
                 max_per_combo=30,
@@ -231,10 +253,10 @@ async def _collect_browser(ctx: SearchContext) -> List[RawJob]:
             return []
     if settings.brave_browser_enabled:
         public = PublicBrowserAdapter()
-        matrix = [(q, loc) for q in ctx.queries[:8] for loc in ("Mumbai", "India", "Remote")]
+        pub_matrix = [(q, loc) for q in ctx.queries[:max(8, len(ctx.profiles))] for loc in ("Mumbai", "India", "Remote")]
         try:
             jobs, errs = await public.search_batch(
-                search_matrix=matrix or PUBLIC_SEARCH_MATRIX,
+                search_matrix=pub_matrix or PUBLIC_SEARCH_MATRIX,
                 max_per_combo=40,
             )
             ctx.errors.extend(errs)
@@ -265,24 +287,12 @@ async def _collect_web(ctx: SearchContext) -> List[RawJob]:
     try:
         dynamic = generate_web_search_queries(ctx.profiles, max_per_profile=6)
         ws_jobs, ws_errs = await web.search_internet(
-            max_total=min(200, ctx.max_per_source)
+            max_total=min(200, ctx.max_per_source), queries=dynamic
         )
         collected.extend(ws_jobs)
         ctx.errors.extend(ws_errs)
-        breaker_hit = any("circuit breaker" in err.lower() for err in ws_errs)
-        if not breaker_hit:
-            delay = float(getattr(ctx.settings, "request_delay_seconds", 1) or 1)
-            for query in dynamic[:12]:
-                try:
-                    extra = await web._search_query(query, "India", 15)
-                    collected.extend(extra)
-                except Exception as e:
-                    ctx.errors.append(f"web_search/{query[:40]}: {e}")
-                await asyncio.sleep(delay)
-        else:
-            ctx.errors.append("web_search: skipped dynamic extras after circuit breaker")
         ctx.stats.record_success("web_search", len(ws_jobs))
-        print(f"  [web_search] {len(ws_jobs)}+ dynamic extras")
+        print(f"  [web_search] {len(ws_jobs)} jobs")
     except Exception as e:
         ctx.errors.append(f"web_search: {e}")
         ctx.stats.record_blocked("web_search", str(e)[:100])
@@ -297,7 +307,7 @@ async def _collect_serp(ctx: SearchContext) -> List[RawJob]:
         ctx.stats.record_disabled("serpapi", "API key not configured")
         return []
     collected: List[RawJob] = []
-    for query in ctx.queries[:10]:
+    for query in ctx.queries[:max(10, len(ctx.profiles))]:
         for loc in ctx.locations[:3]:
             try:
                 jobs = await serp.search(query, loc, 15)
@@ -323,10 +333,10 @@ async def _collect_apify(ctx: SearchContext) -> List[RawJob]:
             ctx.stats.record_disabled("apify_linkedin", "APIFY_API_TOKEN not set")
         return []
     try:
-        titles = ctx.queries[:12]
+        titles = ctx.queries[:max(12, len(ctx.profiles))]
         locs = [loc for loc in ctx.locations if loc.lower() not in ("remote india",)][:6]
         apify_jobs, apify_errs = await apify.search_batch(
-            titles=titles or ["Android Developer", "Backend Engineer"],
+            titles=titles,
             locations=locs or ["Mumbai", "India", "Remote"],
             max_per_search=settings.apify_linkedin_max_rows,
         )

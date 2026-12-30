@@ -6,14 +6,17 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Dict, List, Sequence, Tuple
+from itertools import groupby
+from typing import Dict, List, Tuple
 
 from job_agent.config import get_settings
 from job_agent.discovery.career_portal import resolve_career_portal_ids
 from job_agent.discovery.catalog import SearchContext, list_websites, parallel_collectors
 from job_agent.discovery.company_careers import discover_company_careers
+from job_agent.discovery.freshness import is_fresh_enough
 from job_agent.discovery.source_stats import DiscoveryStatsCollector
 from job_agent.logging_config import get_logger
+from job_agent.matching.company_quality import screen_jobs
 from job_agent.matching.multi_profile import score_job_multi
 from job_agent.normalization.dedupe import deduplicate_jobs_aggressive
 from job_agent.normalization.filters import normalize_job
@@ -72,11 +75,24 @@ def _job_locations() -> List[str]:
     ]
 
 
-def _is_expired(job: NormalizedJob, max_age_days: int) -> bool:
-    if not job.date_posted or max_age_days <= 0:
+def _is_expired(job: NormalizedJob, max_age_days: int, *, now: datetime | None = None) -> bool:
+    return not is_fresh_enough(job, max_age_hours=max_age_days * 24, now=now)
+
+
+def _is_ats_job(job: NormalizedJob) -> bool:
+    from job_agent.discovery.job_ids import is_ats_source, job_looks_like_ats
+
+    return is_ats_source(job.source or "") or job_looks_like_ats(
+        job_url=job.job_url or "",
+        application_url=getattr(job, "application_url", "") or "",
+    )
+
+
+def _ats_fresh_enough(job: NormalizedJob, max_age_days: int) -> bool:
+    """Use the same posting window for ATS and board listings."""
+    if not _is_ats_job(job):
         return False
-    posted = job.date_posted.replace(tzinfo=None) if job.date_posted.tzinfo else job.date_posted
-    return posted < datetime.utcnow() - timedelta(days=max_age_days)
+    return not _is_expired(job, max_age_days)
 
 
 def _looks_closed(job: NormalizedJob) -> bool:
@@ -180,12 +196,15 @@ def _select_top_jobs(
             x, recency_hours, profile_priority, priority_first=True
         )
     )
-    if not strong:
-        return []
-    if limit <= 0:
-        # Soft company/source preference only — keep every qualifying job.
-        return _diversify(strong, len(strong))
-    return _diversify(strong, limit)
+    if limit <= 0 or len(strong) <= limit:
+        return strong
+    # Diversify within a priority group so a cap cannot promote a lower priority.
+    selected = []
+    for _, group in groupby(strong, key=lambda row: _profile_prio(row[2], profile_priority)):
+        selected.extend(_diversify(list(group), limit - len(selected)))
+        if len(selected) == limit:
+            break
+    return selected
 
 
 async def run_discovery(
@@ -201,8 +220,9 @@ async def run_discovery(
     profiles = load_profiles()
     if not profiles:
         print(
-            "  Profile-based search is off. "
-            "Set PROFILE_BASED_SEARCH=true and PROFILE_<ID>=true in .env."
+            "  No active resume profiles. "
+            "With PROFILE_BASED_AGENT=true, enable at least one PROFILE_<ID>=true "
+            "in .env (or set PROFILE_BASED_AGENT=false to run every profile)."
         )
         return DiscoveryResult(
             top_rows=[],
@@ -222,7 +242,10 @@ async def run_discovery(
     locations = _job_locations()
     max_per_source = int(getattr(settings, "max_results_per_source", 200) or 200)
 
-    print(f"  Profiles loaded: {[p.id for p in profiles]}")
+    print(
+        f"  Profiles loaded (priority order): "
+        f"{[(p.priority, p.id) for p in profiles]}"
+    )
     print(f"  Query variants: {len(queries)} across {len(profiles)} profiles")
     print(f"  Locations: {len(locations)}")
     websites = list_websites()
@@ -252,6 +275,9 @@ async def run_discovery(
     print(f"  Parallel website search finished in {time.perf_counter() - started:.0f}s")
 
 
+    # Keep spam out of company lookups and duplicate groups.
+    raw_count = len(raw_jobs)
+    raw_jobs = screen_jobs(raw_jobs, settings)
     # --- Company career feedback loop ---
     if getattr(settings, "enable_company_career_discovery", True):
         print("\n  --- Company career discovery (bounded) ---")
@@ -261,7 +287,8 @@ async def run_discovery(
                 max_companies=int(getattr(settings, "max_company_career_discovery", 50) or 50),
                 delay_s=float(getattr(settings, "request_delay_seconds", 1) or 1),
             )
-            raw_jobs.extend(career_jobs)
+            raw_count += len(career_jobs)
+            raw_jobs.extend(screen_jobs(career_jobs, settings))
             errors.extend(career_errs)
             for k, v in career_counts.items():
                 stats.record_success(k, v)
@@ -270,17 +297,23 @@ async def run_discovery(
             errors.append(f"company_careers: {e}")
             stats.record_blocked("company_careers", str(e)[:100])
 
-    raw_count = len(raw_jobs)
-    print(f"\n  Total raw jobs: {raw_count}")
+    print(f"\n  Total raw jobs: {raw_count}, screened out: {raw_count - len(raw_jobs)}")
 
     # --- Normalize / dedupe / filter ---
     normalized = [normalize_job(r) for r in raw_jobs]
     normalized_count = len(normalized)
-    deduped = deduplicate_jobs_aggressive(normalized)
+    # Filter first so an undated or stale copy cannot displace a recent posting.
+    max_age = settings.max_job_age_days
+    now = datetime.utcnow()
+    recent = [j for j in normalized if not _is_expired(j, max_age, now=now)]
+    print(f"  Posted within {max_age * 24} hours: {len(recent)}/{normalized_count}")
+    deduped = deduplicate_jobs_aggressive(recent)
     deduped_count = len(deduped)
+    valid = [j for j in deduped if not _looks_closed(j)]
 
-    max_age = int(getattr(settings, "max_job_age_days", 30) or 30)
-    valid = [j for j in deduped if not _is_expired(j, max_age) and not _looks_closed(j)]
+    from job_agent.matching.preferences import filter_by_preferences
+
+    valid = filter_by_preferences(valid, settings)
 
     # --- Score against all profiles ---
     matches_meta: List[Tuple[JobMatch, str, str]] = []
@@ -290,23 +323,12 @@ async def run_discovery(
         if not result:
             continue
         match, track, resume_used = result
-        # Attach matched profile id for Resume/Referral agents
-        pid = (
-            "android" if resume_used == "Android"
-            else "backend" if resume_used == "Backend"
-            else resume_used.lower()
-        )
-        match.job.matched_profiles = [pid]
+        pid = match.job.matched_profiles[0]
         matches_meta.append((match, track, resume_used))
-        if pid in profile_counts:
-            profile_counts[pid] += 1
-        elif resume_used.lower() in profile_counts:
-            profile_counts[resume_used.lower()] += 1
+        profile_counts[pid] += 1
 
     profile_priority = {p.id: p.priority for p in profiles}
     profile_priority.update({p.label.lower(): p.priority for p in profiles})
-    profile_priority.setdefault("android", 1)
-    profile_priority.setdefault("backend", 2)
     top_n = int(getattr(settings, "top_jobs_count", 0) or 0)
     strong_min = float(getattr(settings, "top_jobs_priority_score", 70) or 70)
     top = _select_top_jobs(

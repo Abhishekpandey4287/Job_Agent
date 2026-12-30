@@ -1,7 +1,6 @@
 """Deterministic match scoring engine."""
 
 import re
-from typing import List
 
 from job_agent.matching.skill_intelligence import (
     SkillAnalyzer,
@@ -57,9 +56,12 @@ SENIORITY_ORDER = {
 
 
 class MatchScorer:
-    def __init__(self, resume: MasterResume, role_track: str = "ANDROID"):
+    def __init__(
+        self, resume: MasterResume, role_track: str = "ANDROID", *, role_keywords: tuple[str, ...] = ()
+    ):
         self.resume = resume
         self.role_track = role_track.upper()
+        self.role_keywords = role_keywords or (self.role_track.replace("-", " "),)
         self.analyzer = SkillAnalyzer(resume, role_track=self.role_track)
 
     def score(self, job: NormalizedJob) -> JobMatch:
@@ -139,16 +141,17 @@ class MatchScorer:
         is_android_relevant left Backend/Flutter roles permanently at 0/20.
         """
         title_lower = (job.title or "").lower()
-        keywords = ROLE_TITLE_KEYWORDS.get(
-            self.role_track, ROLE_TITLE_KEYWORDS["ANDROID"]
-        )
+        keywords = ROLE_TITLE_KEYWORDS.get(self.role_track, self.role_keywords)
 
-        if any(k in title_lower for k in keywords):
+        def mentions_role(text: str) -> bool:
+            return any(
+                re.search(rf"(?<!\w){re.escape(k.lower())}(?!\w)", text)
+                for k in keywords if k
+            )
+
+        if mentions_role(title_lower):
             return 20.0
-
-        # Track-relevant but the title doesn't say so (matched via description)
-        desc_lower = (job.description or "")[:3000].lower()
-        if any(k in desc_lower for k in keywords):
+        if mentions_role((job.description or "")[:3000].lower()):
             return 14.0
 
         if job.is_android_relevant and self.role_track in MOBILE_TRACKS:

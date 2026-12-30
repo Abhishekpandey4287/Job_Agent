@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
-from typing import List, Sequence, Tuple
+from typing import Sequence, Tuple
 
 from job_agent.matching.dual_track import RoleTrack, classify_role_track
 from job_agent.matching.scorer import MatchScorer
 from job_agent.profiles import ResumeProfile
+from job_agent.profiles.query_generator import ROLE_SYNONYMS
 from job_agent.schemas import JobMatch, NormalizedJob
 
 # Obvious non-engineering titles — never export as Android/Backend matches
@@ -26,7 +27,7 @@ NON_ENG_TITLE = re.compile(
 
 def _profile_title_hit(job: NormalizedJob, profile: ResumeProfile) -> bool:
     """True if title/description mentions this profile's role signals."""
-    text = f"{job.title} {job.description[:2000]}".lower()
+    text = job.description[:2000].lower()
     title = (job.title or "").lower()
 
     # Strong signals preferred in the title
@@ -48,6 +49,7 @@ def _profile_title_hit(job: NormalizedJob, profile: ResumeProfile) -> bool:
         "cloud": ("aws", "gcp", "azure", "cloud engineer"),
     }
     phrases = list(family.get(profile.id, ()))
+    phrases.extend(q.lower() for q in ROLE_SYNONYMS.get(profile.id, ()))
     phrases.append(profile.id.lower())
     if profile.label:
         phrases.append(profile.label.lower())
@@ -62,16 +64,16 @@ def _profile_title_hit(job: NormalizedJob, profile: ResumeProfile) -> bool:
         phrases.append(al)
 
     # Title match is enough
-    if any(p in title for p in phrases if len(p) >= 3):
+    if any(re.search(rf"(?<!\w){re.escape(p)}(?!\w)", title) for p in phrases if p):
         return True
     # Mobile profiles: require a clear title signal (descriptions are too noisy on remote boards)
-    if profile.id in ("android", "flutter", "ios", "mobile"):
+    if profile.id in ("android", "flutter", "ios", "mobile") or NON_ENG_TITLE.search(title):
         return False
     # Description: require a stronger engineering phrase (not bare "mobile")
     strong = [p for p in phrases if " " in p or p in (
         "android", "kotlin", "java", "flutter", "devops", "backend", "ios", "swift", "compose",
     )]
-    return any(p in text for p in strong)
+    return any(re.search(rf"(?<!\w){re.escape(p)}(?!\w)", text) for p in strong)
 
 
 def score_job_multi(
@@ -80,16 +82,13 @@ def score_job_multi(
     *,
     min_score: float = 0.0,
 ) -> Tuple[JobMatch, str, str] | None:
-    """Return (best_match, role_track_label, profile_id) or None if irrelevant.
+    """Return (best_match, role_track_label, resume_label) or None if irrelevant.
 
-    role_track_label stays ANDROID/BACKEND/HYBRID when classifiable, else PROFILE_ID upper.
-    profile_id is the folder id used by Resume Agent.
+    The winning canonical id travels with the job for downstream agents.
     """
     if not profiles:
         return None
     if job.location_tier == 0:
-        return None
-    if NON_ENG_TITLE.search(job.title or ""):
         return None
 
     track = classify_role_track(job.title, job.description)
@@ -97,27 +96,21 @@ def score_job_multi(
     best_profile: ResumeProfile | None = None
 
     for profile in profiles:
-        if track == RoleTrack.IRRELEVANT and not _profile_title_hit(job, profile):
+        if track == RoleTrack.ANDROID and profile.id in {"backend", "java"}:
             continue
-        # Classic track gating: don't score backend-only jobs against android-only profile
-        if track == RoleTrack.ANDROID and profile.id in ("backend", "java", "devops", "cloud"):
-            if not _profile_title_hit(job, profile):
-                continue
-        if track == RoleTrack.BACKEND and profile.id in ("android", "flutter", "ios"):
-            if not _profile_title_hit(job, profile):
-                continue
-
+        if not _profile_title_hit(job, profile):
+            continue
+        if profile.id in ("android", "backend", "java") and NON_ENG_TITLE.search(job.title):
+            continue
         role_hint = profile.id.upper()
-        if track == RoleTrack.HYBRID:
+        if track == RoleTrack.HYBRID and profile.id in ("android", "backend"):
             role_hint = "HYBRID"
-        elif track == RoleTrack.ANDROID and profile.id == "android":
-            role_hint = "ANDROID"
-        elif track == RoleTrack.BACKEND and profile.id in ("backend", "java"):
-            role_hint = "BACKEND"
 
-        scorer = MatchScorer(profile.resume, role_track=role_hint)
-        if profile.id in ("android", "flutter", "ios", "mobile"):
-            job.is_android_relevant = True
+        keywords = (
+            profile.id.replace("-", " "), profile.label, *profile.title_hints,
+            *ROLE_SYNONYMS.get(profile.id, ()), *profile.aliases,
+        )
+        scorer = MatchScorer(profile.resume, role_track=role_hint, role_keywords=keywords)
         match = scorer.score(job)
         if best is None or match.match_score > best.match_score:
             best = match
@@ -135,27 +128,12 @@ def score_job_multi(
         return None
     if best.match_score < min_score:
         return None
-    if not _profile_title_hit(job, best_profile):
-        return None
-
-    if track != RoleTrack.IRRELEVANT:
+    track_label = best_profile.role_track_label
+    if track == RoleTrack.HYBRID and best_profile.id in ("android", "backend"):
         track_label = track.value
-    else:
-        track_label = best_profile.role_track_label
+    best.job.matched_profiles = [best_profile.id]
 
     # Prefer human label (Android / Backend / Flutter) for Excel + resume folders
     resume_used = best_profile.label or best_profile.id.title()
 
     return best, track_label, resume_used
-
-
-def is_job_relevant_multi(
-    job: NormalizedJob,
-    profiles: Sequence[ResumeProfile],
-) -> Tuple[bool, str, str]:
-    """Quick relevance: location OK and at least one profile scores > soft floor."""
-    result = score_job_multi(job, profiles, min_score=35.0)
-    if not result:
-        return False, RoleTrack.IRRELEVANT.value, ""
-    _, track, resume_used = result
-    return True, track, resume_used

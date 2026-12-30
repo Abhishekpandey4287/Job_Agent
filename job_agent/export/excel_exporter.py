@@ -1,6 +1,5 @@
 """Excel report generator with clickable links."""
 
-from datetime import datetime
 from pathlib import Path
 from typing import List
 

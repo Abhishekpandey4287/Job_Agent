@@ -15,3 +15,5 @@ def test_matches_location_india():
 
 def test_matches_location_remote():
     assert matches_location("Remote - India", "", "Remote")
+    assert matches_location("Remote Worldwide", "Hiring worldwide, work from anywhere", "Remote")
+    assert not matches_location("Remote - US Only", "US only remote role", "Remote")

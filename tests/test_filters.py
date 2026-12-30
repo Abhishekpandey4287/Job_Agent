@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta
 
-import pytest
 
 from job_agent.normalization.filters import (
     classify_location,
@@ -93,3 +92,19 @@ def test_recency_filter():
     jobs = [normalize_job(raw_recent), normalize_job(raw_old)]
     recent = filter_by_recency(jobs, hours=24)
     assert len(recent) == 1
+
+
+def test_recency_drops_undated_when_dated_exist():
+    dated = RawJob(
+        source="test", title="Android Dev", company="Co",
+        location="Mumbai", job_url="https://a.com/7",
+        date_posted=datetime.utcnow() - timedelta(hours=2),
+    )
+    undated = RawJob(
+        source="test", title="Android Dev", company="Co2",
+        location="Mumbai", job_url="https://a.com/8",
+    )
+    jobs = [normalize_job(dated), normalize_job(undated)]
+    recent = filter_by_recency(jobs, hours=24, drop_undated_when_dated_exist=True)
+    assert len(recent) == 1
+    assert recent[0].company == "Co"

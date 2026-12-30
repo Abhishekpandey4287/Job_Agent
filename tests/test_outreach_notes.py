@@ -1,6 +1,6 @@
 """Tests for LinkedIn connection note generation."""
 
-from job_agent.outreach.note_generator import template_connection_note, _trim_note
+from job_agent.outreach.note_generator import template_connection_note
 from job_agent.outreach.schemas import ContactPriority, LinkedInContact
 from job_agent.matching.scorer import MatchScorer
 from job_agent.normalization.filters import normalize_job

@@ -22,11 +22,12 @@ class AshbyAdapter(JobSourceAdapter):
         if not orgs:
             return []
 
+        per_org = max(3, max_results // max(len(orgs), 1))
         jobs: List[RawJob] = []
+
         async with httpx.AsyncClient(timeout=25.0) as client:
             for org in orgs:
-                if len(jobs) >= max_results:
-                    break
+                org_hits = 0
                 url = f"https://api.ashbyhq.com/posting-api/job-board/{org}"
                 try:
                     resp = await client.get(url)
@@ -37,6 +38,9 @@ class AshbyAdapter(JobSourceAdapter):
                     continue
 
                 for item in data.get("jobs", []):
+                    if org_hits >= per_org:
+                        break
+
                     title = item.get("title", "")
                     desc = item.get("descriptionPlain", "") or item.get("descriptionHtml", "")[:3000]
                     loc = item.get("location", "") or ""
@@ -49,10 +53,10 @@ class AshbyAdapter(JobSourceAdapter):
 
                     posted = None
                     verified = DateVerification.UNKNOWN
-                    pub = item.get("publishedAt") or item.get("updatedAt")
+                    pub = item.get("publishedAt")
                     if pub:
                         try:
-                            posted = datetime.fromisoformat(pub.replace("Z", "+00:00")).replace(tzinfo=None)
+                            posted = datetime.fromisoformat(pub.replace("Z", "+00:00"))
                             verified = DateVerification.VERIFIED
                         except (ValueError, TypeError):
                             pass
@@ -72,7 +76,6 @@ class AshbyAdapter(JobSourceAdapter):
                         is_remote="remote" in str(loc).lower(),
                         raw_data=item,
                     ))
-                    if len(jobs) >= max_results:
-                        break
+                    org_hits += 1
 
-        return jobs
+        return jobs[:max_results]

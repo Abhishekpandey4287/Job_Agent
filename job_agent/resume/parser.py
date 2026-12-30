@@ -69,14 +69,6 @@ class ResumeParser:
             skills.update(t.lower().strip() for t in proj.technologies)
         return skills
 
-    def save_json(self, resume: MasterResume, path: Optional[Path] = None) -> Path:
-        target = path or self.json_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(resume.model_dump(), f, indent=2, ensure_ascii=False)
-        return target
-
-
 def _extract_section(text: str, start: str, end: str) -> str:
     pattern = rf"{start}\s*(.*?)\s*{end}"
     match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)

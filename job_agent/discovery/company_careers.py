@@ -10,7 +10,6 @@ import asyncio
 import re
 from collections import Counter
 from typing import Dict, List, Set, Tuple
-from urllib.parse import urlparse
 
 import httpx
 

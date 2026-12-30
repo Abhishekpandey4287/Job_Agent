@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -59,12 +60,6 @@ class SkillClassification(str, Enum):
 
 
 @dataclass
-class ClassifiedSkill:
-    name: str
-    classification: SkillClassification
-
-
-@dataclass
 class SkillAnalysis:
     explicit: List[str] = field(default_factory=list)
     implied: List[str] = field(default_factory=list)
@@ -80,6 +75,7 @@ class SkillAnalysis:
         return self.unsupported
 
 
+@lru_cache(maxsize=1)
 def _load_knowledge() -> dict:
     if SKILL_KNOWLEDGE_PATH.exists():
         return json.loads(SKILL_KNOWLEDGE_PATH.read_text(encoding="utf-8"))
@@ -106,7 +102,10 @@ def _skill_in_resume(resume_skills: Set[str], aliases: List[str]) -> bool:
 
 
 def _in_jd(jd_text: str, aliases: List[str]) -> bool:
-    return any(alias in jd_text for alias in aliases)
+    return any(
+        alias and alias in jd_text and re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", jd_text)
+        for alias in aliases
+    )
 
 
 def _display_name(key: str) -> str:
@@ -184,6 +183,13 @@ class SkillAnalyzer:
             else:
                 analysis.unsupported.append(name)
 
+        if self.role_track not in {"ANDROID", "BACKEND", "HYBRID"}:
+            for group in self.resume.technical_skills.values():
+                for skill in group:
+                    key = skill.lower().strip()
+                    if key and key not in seen and _in_jd(jd_lower, [key]):
+                        analysis.explicit.append(skill)
+                        seen.add(key)
         return analysis
 
     def _implied_pool(self) -> Dict[str, List[str]]:
@@ -193,7 +199,7 @@ class SkillAnalyzer:
             merged = dict(self._android_implied)
             merged.update(self._backend_implied)
             return merged
-        return dict(self._android_implied)
+        return dict(self._android_implied) if self.role_track == "ANDROID" else {}
 
     def _classify_core_skill(
         self, skill_key: str, aliases: List[str], jd_lower: str

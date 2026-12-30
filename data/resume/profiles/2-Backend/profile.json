@@ -2,12 +2,19 @@
   "id": "backend",
   "label": "Backend",
   "priority": 2,
-  "aliases": ["BACKEND", "Java", "Java Backend", "Spring Boot", "Microservices"],
+  "aliases": [
+    "BACKEND",
+    "Java",
+    "Java Backend",
+    "Spring Boot",
+    "Microservices"
+  ],
   "title_hints": [
     "Java Backend Developer",
     "Spring Boot Developer",
     "Java Developer",
     "Backend Engineer",
     "Microservices Engineer"
-  ]
+  ],
+  "enabled": false
 }

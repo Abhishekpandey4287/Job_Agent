@@ -3,21 +3,31 @@ import { BrowserRouter, Routes, Route, NavLink, useNavigate, useParams } from 'r
 
 const API = '/api'
 
+async function requestJson(url, options) {
+  const response = await fetch(url, options)
+  const body = await response.json()
+  if (!response.ok) throw new Error(typeof body.detail === 'string' ? body.detail : response.statusText)
+  return body
+}
+
 function useFetch(url) {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [revision, setRevision] = useState(0)
+  const refetch = useCallback(() => setRevision(n => n + 1), [])
 
-  const refetch = useCallback(() => {
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
     setLoading(true)
-    fetch(url)
-      .then(r => { if (!r.ok) throw new Error(r.statusText); return r.json() })
-      .then(setData)
-      .catch(e => setError(e.message))
-      .finally(() => setLoading(false))
-  }, [url])
-
-  useEffect(() => { refetch() }, [refetch])
+    setError(null)
+    requestJson(url, { signal })
+      .then(result => { if (!signal.aborted) setData(result) })
+      .catch(e => { if (!signal.aborted) setError(e.message) })
+      .finally(() => { if (!signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [url, revision])
   return { data, loading, error, refetch }
 }
 
@@ -36,14 +46,16 @@ function badgeClass(cat) {
 }
 
 function Overview() {
-  const { data: stats, loading } = useFetch(`${API}/dashboard/stats`)
+  const { data: stats, loading, error } = useFetch(`${API}/dashboard/stats`)
   const navigate = useNavigate()
   const [running, setRunning] = useState(false)
 
   async function runSearch() {
     setRunning(true)
     try {
-      await fetch(`${API}/pipeline/run`, { method: 'POST' })
+      const result = await requestJson(`${API}/pipeline/run`, { method: 'POST' })
+      const failed = result.steps.find(step => !step.success)
+      if (failed) throw new Error(failed.message || failed.agent_id)
       window.location.reload()
     } catch (e) {
       alert('Pipeline failed: ' + e.message)
@@ -52,6 +64,7 @@ function Overview() {
     }
   }
 
+  if (error) return <p role="alert">{error}</p>
   if (loading) return <div className="loading">Loading...</div>
 
   return (
@@ -78,19 +91,25 @@ function Overview() {
   )
 }
 
-function JobsList() {
+function JobsList({ today = false }) {
   const [filters, setFilters] = useState({ status: '', min_score: '', company: '' })
-  const query = new URLSearchParams()
+  const [company, setCompany] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => setCompany(filters.company.trim()), 250)
+    return () => clearTimeout(timer)
+  }, [filters.company])
+  const query = new URLSearchParams({ limit: '100' })
+  if (today) query.set('today', 'true')
   if (filters.status) query.set('status', filters.status)
   if (filters.min_score) query.set('min_score', filters.min_score)
-  if (filters.company) query.set('company', filters.company)
-  const url = `${API}/jobs?${query}&limit=100`
-  const { data: jobs, loading } = useFetch(url)
+  if (company) query.set('company', company)
+  const url = `${API}/jobs?${query}`
+  const { data: jobs, loading, error } = useFetch(url)
   const navigate = useNavigate()
 
   return (
     <div>
-      <h2 className="page-title">Today's Jobs</h2>
+      <h2 className="page-title">{today ? "Today's Jobs" : 'Application Tracker'}</h2>
       <div className="filter-bar">
         <input placeholder="Company..." value={filters.company}
           onChange={e => setFilters(f => ({ ...f, company: e.target.value }))} />
@@ -100,6 +119,8 @@ function JobsList() {
           <option value="MATCHED">Matched</option>
           <option value="RESUME_GENERATED">Resume Generated</option>
           <option value="READY_TO_APPLY">Ready to Apply</option>
+          <option value="APPLICATION_STARTED">Application Started</option>
+          <option value="OFFER">Offer</option>
           <option value="APPLIED">Applied</option>
           <option value="INTERVIEW">Interview</option>
           <option value="REJECTED">Rejected</option>
@@ -112,7 +133,7 @@ function JobsList() {
           <option value="60">60+</option>
         </select>
       </div>
-      {loading ? <div className="loading">Loading jobs...</div> : (
+      {error ? <p role="alert">{error}</p> : loading ? <div className="loading">Loading jobs...</div> : (
         <div className="jobs-table">
           <table>
             <thead>
@@ -146,26 +167,34 @@ function JobsList() {
 
 function JobDetail() {
   const { jobId } = useParams()
-  const { data: job, loading, refetch } = useFetch(`${API}/jobs/${jobId}`)
+  const { data: job, loading, error, refetch } = useFetch(`${API}/jobs/${jobId}`)
+
+  const [pending, setPending] = useState(false)
+  const [actionError, setActionError] = useState('')
+  const [packet, setPacket] = useState(null)
 
   async function updateStatus(status) {
-    await fetch(`${API}/jobs/${jobId}/status`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status }),
-    })
-    refetch()
+    const prepare = !status
+    setPending(true)
+    setActionError('')
+    try {
+      const result = await requestJson(`${API}/jobs/${jobId}/${prepare ? 'apply' : 'status'}`, {
+        method: prepare ? 'POST' : 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(prepare ? { approve: true } : { status }),
+      })
+      setPacket(prepare ? result : null)
+      const url = result.artifacts?.application_url
+      if (prepare && /^https?:\/\//i.test(url)) window.open(url, '_blank', 'noopener,noreferrer')
+      refetch()
+    } catch (e) {
+      setActionError(e.message)
+    } finally {
+      setPending(false)
+    }
   }
 
-  async function apply() {
-    await fetch(`${API}/jobs/${jobId}/apply`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ approve: true }),
-    })
-    refetch()
-  }
-
+  if (error) return <p role="alert">{error}</p>
   if (loading) return <div className="loading">Loading...</div>
   if (!job) return <div className="loading">Job not found</div>
 
@@ -183,10 +212,14 @@ function JobDetail() {
         {job.application_url && (
           <a className="btn btn-primary" href={job.application_url} target="_blank" rel="noopener">Open Application</a>
         )}
-        <button className="btn btn-success" onClick={apply}>Approve & Apply</button>
-        <button className="btn btn-secondary" onClick={() => updateStatus('APPLIED')}>Mark Applied</button>
-        <button className="btn btn-secondary" onClick={() => updateStatus('INTERVIEW')}>Mark Interview</button>
-        <button className="btn btn-secondary" onClick={() => updateStatus('REJECTED')}>Mark Rejected</button>
+        {!['APPLIED', 'INTERVIEW', 'REJECTED', 'OFFER'].includes(job.application_status) && (
+          <button className="btn btn-success" disabled={pending} onClick={() => updateStatus()}>
+            Prepare to apply (manual)
+          </button>
+        )}
+        <button className="btn btn-secondary" disabled={pending} onClick={() => updateStatus('APPLIED')}>Mark Applied</button>
+        <button className="btn btn-secondary" disabled={pending} onClick={() => updateStatus('INTERVIEW')}>Mark Interview</button>
+        <button className="btn btn-secondary" disabled={pending} onClick={() => updateStatus('REJECTED')}>Mark Rejected</button>
         {job.resume_tex_path && (
           <a className="btn btn-secondary" href={`${API}/resume/download/${jobId}?format=tex`}>Download .tex</a>
         )}
@@ -194,6 +227,14 @@ function JobDetail() {
           <a className="btn btn-secondary" href={`${API}/resume/download/${jobId}?format=pdf`}>Download PDF</a>
         )}
       </div>
+
+      {actionError && <p role="alert">{actionError}</p>}
+      {packet?.job_id === jobId && (
+        <div className="detail-panel">
+          <h3>Manual application checklist</h3>
+          <ol>{packet.checklist.map(item => <li key={item}>{item}</li>)}</ol>
+        </div>
+      )}
 
       <div className="detail-panel">
         <h3>Match Analysis</h3>
@@ -211,7 +252,8 @@ function JobDetail() {
 }
 
 function MasterResume() {
-  const { data: resume, loading } = useFetch(`${API}/resume/master`)
+  const { data: resume, loading, error } = useFetch(`${API}/resume/master`)
+  if (error) return <p role="alert">{error}</p>
   if (loading) return <div className="loading">Loading...</div>
   return (
     <div>
@@ -253,7 +295,7 @@ export default function App() {
         <main className="main">
           <Routes>
             <Route path="/" element={<Overview />} />
-            <Route path="/jobs" element={<JobsList />} />
+            <Route path="/jobs" element={<JobsList today />} />
             <Route path="/jobs/:jobId" element={<JobDetail />} />
             <Route path="/tracker" element={<Tracker />} />
             <Route path="/resume" element={<MasterResume />} />

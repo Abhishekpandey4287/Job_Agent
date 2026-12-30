@@ -4,22 +4,25 @@ Edit ``RULES`` in this file to change what counts as a duplicate or as
 already applied. The job search calls ``exclude_known_jobs`` and does not
 contain the matching rules itself.
 
-A job is removed when any previous workbook has the same application link,
-the same job id, or the same company and title. A row whose Status is
-applied, interviewing, offered, or rejected is always removed.
+A job is removed when any previous workbook has the same application link
+(Direct Application Link / application_url). Job id, company name, and title
+are ignored for duplicate detection. A row whose Status is applied,
+interviewing, offered, or rejected is still removed when that same
+application link reappears (company cool-down).
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable, Sequence
-from urllib.parse import urlparse
 
 from openpyxl import load_workbook
 
 from job_agent.logging_config import get_logger
+from job_agent.normalization.urls import canonical_job_url
 
 logger = get_logger(__name__)
 
@@ -28,10 +31,11 @@ logger = get_logger(__name__)
 class HistoryRules:
     """Knobs for the history comparison. Change these, not the search pipeline."""
 
-    # Remove a job when any older workbook already lists it.
+    # Remove a job when any older workbook already lists the same application URL.
     drop_previously_seen: bool = True
-    # Same company and title counts as the same job even if the city text differs.
-    match_company_and_title: bool = True
+    # Optional extras — off by default; duplicates are application-URL only.
+    match_company_and_title: bool = False
+    match_job_id: bool = False
     # Also treat these Status / Application Status values as already applied.
     # Matching is case-insensitive. The word "applied" is always included.
     applied_statuses: tuple[str, ...] = (
@@ -41,6 +45,24 @@ class HistoryRules:
         "offer",
         "rejected",
     )
+    # After an applied-status hit, keep suppressing for this many days (0 = forever).
+    company_cooldown_days: int = 90
+    # For previously-seen (not applied) jobs: re-allow after N days (0 = never re-allow).
+    seen_job_cooldown_days: int = 0
+
+
+def rules_from_settings() -> HistoryRules:
+    """Build HistoryRules from live Settings (cool-down knobs)."""
+    try:
+        from job_agent.config import get_settings
+
+        settings = get_settings()
+        return HistoryRules(
+            company_cooldown_days=int(getattr(settings, "company_cooldown_days", 90)),
+            seen_job_cooldown_days=int(getattr(settings, "seen_job_cooldown_days", 0) or 0),
+        )
+    except Exception:
+        return HistoryRules()
 
 
 RULES = HistoryRules()
@@ -64,6 +86,7 @@ class _PastJob:
     keys: set[str]
     applied: bool
     label: str
+    seen_at: datetime | None = None
 
 
 def exclude_known_jobs(
@@ -79,11 +102,12 @@ def exclude_known_jobs(
     job search. ``skip_file`` is the workbook about to be written, so a
     re-run the same day does not erase that file's own fresh jobs.
     """
-    active = rules or RULES
-    past = _load_history(output_dir, skip_file=skip_file, rules=active)
-    if not past:
-        return HistoryReport(kept=list(rows), workbooks=_workbook_paths(output_dir, skip_file))
+    active = rules or rules_from_settings()
+    paths = _workbook_paths(output_dir, skip_file)
+    if not rows or not paths:
+        return HistoryReport(kept=list(rows), workbooks=paths)
 
+    seen, applied = _history_index(paths, active, datetime.utcnow())
     kept = []
     removed_seen = 0
     removed_applied = 0
@@ -91,13 +115,13 @@ def exclude_known_jobs(
     for row in rows:
         match = row[0]
         keys = keys_for_job(match.job, rules=active)
-        hit = _find_hit(keys, past, rules=active)
-        if hit is None:
+        already_applied = not keys.isdisjoint(applied)
+        if not already_applied and keys.isdisjoint(seen):
             kept.append(row)
             continue
-        if hit.applied:
+        if already_applied:
             removed_applied += 1
-            reason = "already applied"
+            reason = "company cool-down / already applied"
         else:
             removed_seen += 1
             reason = "already in an earlier Excel"
@@ -115,7 +139,7 @@ def exclude_known_jobs(
         kept=kept,
         removed_seen=removed_seen,
         removed_applied=removed_applied,
-        workbooks=_workbook_paths(output_dir, skip_file),
+        workbooks=paths,
         samples=samples,
     )
     logger.info(
@@ -129,13 +153,14 @@ def exclude_known_jobs(
 
 
 def keys_for_job(job, *, rules: HistoryRules | None = None) -> set[str]:
-    """Identity keys for a newly discovered job. Edit this to match differently."""
+    """Identity keys for a newly discovered job.
+
+    Default: application URL only. Job id / company / title are unused unless
+    the matching knobs on ``HistoryRules`` are turned on.
+    """
     active = rules or RULES
-    urls = [
-        getattr(job, "application_url", "") or "",
-        getattr(job, "job_url", "") or "",
-        getattr(job, "career_portal_url", "") or "",
-    ]
+    application_url = getattr(job, "application_url", "") or getattr(job, "job_url", "")
+    urls = [application_url]
     ids = [
         getattr(job, "source_job_id", "") or "",
         getattr(job, "career_portal_job_id", "") or "",
@@ -164,33 +189,54 @@ def _workbook_paths(output_dir: Path, skip_file: Path | None) -> list[Path]:
     return found
 
 
-def _load_history(
-    output_dir: Path,
-    *,
-    skip_file: Path | None,
-    rules: HistoryRules,
-) -> list[_PastJob]:
-    past: list[_PastJob] = []
-    for path in _workbook_paths(output_dir, skip_file):
+def _history_index(
+    paths: Sequence[Path], rules: HistoryRules, now: datetime
+) -> tuple[set[str], set[str]]:
+    """Index active keys once. Applied matches take precedence over seen matches."""
+    seen: set[str] = set()
+    applied: set[str] = set()
+    for path in paths:
         try:
-            past.extend(_read_workbook(path, rules))
+            items = _read_workbook(path, rules)
         except Exception as e:
             logger.warning("history_workbook_skipped", path=str(path), error=str(e)[:160])
-    return past
+            continue
+        for item in items:
+            if item.applied:
+                if _within_cooldown(item, days=rules.company_cooldown_days, now=now):
+                    applied.update(item.keys)
+            elif rules.drop_previously_seen and _within_cooldown(
+                item, days=rules.seen_job_cooldown_days, now=now
+            ):
+                seen.update(item.keys)
+    return seen, applied
+
+
+def _workbook_mtime(path: Path) -> datetime | None:
+    try:
+        return datetime.utcfromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return None
 
 
 def _read_workbook(path: Path, rules: HistoryRules) -> list[_PastJob]:
     wb = load_workbook(str(path), read_only=False, data_only=False)
+    seen_at = _workbook_mtime(path)
     jobs: list[_PastJob] = []
     try:
         for ws in wb.worksheets:
-            jobs.extend(_read_sheet(ws, rules))
+            jobs.extend(_read_sheet(ws, rules, seen_at=seen_at))
     finally:
         wb.close()
     return jobs
 
 
-def _read_sheet(ws, rules: HistoryRules) -> list[_PastJob]:
+def _read_sheet(
+    ws,
+    rules: HistoryRules,
+    *,
+    seen_at: datetime | None = None,
+) -> list[_PastJob]:
     rows = ws.iter_rows(min_row=1, max_row=1)
     header_row = next(rows, None)
     if not header_row:
@@ -209,10 +255,8 @@ def _read_sheet(ws, rules: HistoryRules) -> list[_PastJob]:
         company = _text(row, headers, "company")
         if not title or not company:
             continue
-        urls = [
-            _link(row, headers, "direct application link"),
-            _link(row, headers, "career portal url"),
-        ]
+        # Default duplicate key is Direct Application Link only.
+        urls = [_link(row, headers, "direct application link")]
         job_ids = [
             _text(row, headers, "job id"),
             _text(row, headers, "career portal job id"),
@@ -221,7 +265,14 @@ def _read_sheet(ws, rules: HistoryRules) -> list[_PastJob]:
         keys = _keys(title=title, company=company, urls=urls, job_ids=job_ids, rules=rules)
         if not keys:
             continue
-        jobs.append(_PastJob(keys=keys, applied=_is_applied(status, rules), label=f"{company} — {title}"))
+        jobs.append(
+            _PastJob(
+                keys=keys,
+                applied=_is_applied(status, rules),
+                label=f"{company} — {title}",
+                seen_at=seen_at,
+            )
+        )
     return jobs
 
 
@@ -258,13 +309,14 @@ def _keys(
 ) -> set[str]:
     keys: set[str] = set()
     for url in urls:
-        canon = _canon_url(url)
+        canon = canonical_job_url(url)
         if canon:
             keys.add(f"url:{canon}")
-    for job_id in job_ids:
-        token = _norm_id(job_id)
-        if token:
-            keys.add(f"id:{token}")
+    if rules.match_job_id:
+        for job_id in job_ids:
+            token = _norm_id(job_id)
+            if token:
+                keys.add(f"id:{token}")
     if rules.match_company_and_title:
         company_key = _norm_text(company)
         title_key = _norm_text(title)
@@ -273,18 +325,13 @@ def _keys(
     return keys
 
 
-def _find_hit(keys: set[str], past: Sequence[_PastJob], *, rules: HistoryRules) -> _PastJob | None:
-    if not keys:
-        return None
-    seen = None
-    for item in past:
-        if not (keys & item.keys):
-            continue
-        if item.applied:
-            return item
-        if rules.drop_previously_seen and seen is None:
-            seen = item
-    return seen
+def _within_cooldown(item: _PastJob, *, days: int, now: datetime) -> bool:
+    """True if the past hit is still inside the cool-down window."""
+    if days <= 0:
+        return True  # forever
+    if item.seen_at is None:
+        return True
+    return item.seen_at >= (now - timedelta(days=days))
 
 
 def _is_applied(status: str, rules: HistoryRules) -> bool:
@@ -295,18 +342,6 @@ def _is_applied(status: str, rules: HistoryRules) -> bool:
         return True
     token = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
     return token in {item.strip().lower() for item in rules.applied_statuses}
-
-
-def _canon_url(url: str) -> str:
-    text = (url or "").strip()
-    if not text.lower().startswith("http"):
-        return ""
-    parsed = urlparse(text)
-    host = parsed.netloc.lower().removeprefix("www.")
-    path = parsed.path.rstrip("/").lower()
-    if not host:
-        return ""
-    return f"{host}{path}"
 
 
 def _norm_text(value: str) -> str:

@@ -1,0 +1,51 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: job-agent-backend
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/jobagent}
+    username: ${SPRING_DATASOURCE_USERNAME:jobagent}
+    password: ${SPRING_DATASOURCE_PASSWORD:change-me-postgres-password-before-deployment}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 12MB
+
+jobagent:
+  jwt:
+    secret: ${JWT_SECRET:change-me-jwt-secret-before-deployment}
+    expiration-ms: 86400000
+  admin:
+    username: ${ADMIN_USERNAME:admin}
+    password: ${ADMIN_PASSWORD:change-me-admin-password-before-deployment}
+  worker:
+    base-url: ${WORKER_BASE_URL:http://localhost:8090}
+    shared-secret: ${WORKER_SHARED_SECRET:change-me-worker-shared-secret-before-deployment}
+    heartbeat-stale-seconds: 90
+    execution-timeout-minutes: 180
+  storage:
+    data-dir: ${AGENT_DATA_DIR:./data}
+    output-dir: ${AGENT_OUTPUT_DIR:./output}
+    log-dir: ${AGENT_LOG_DIR:./logs}
+  scheduler:
+    enabled: ${SCHEDULER_ENABLED:true}
+    cron: "0 45 7 * * *"
+    zone: Asia/Kolkata
+  security:
+    enforce-strong-secrets: ${ENFORCE_STRONG_SECRETS:false}
+
+logging:
+  level:
+    com.jobagent: INFO

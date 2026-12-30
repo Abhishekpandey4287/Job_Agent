@@ -2,8 +2,19 @@
 # Start today's job once, after 07:45 local time.
 # Launchd runs the copy in ~/Library/Application Support/job-search
 # because it is not allowed to read ~/Downloads.
+#
+# Off switch: ~/Library/Application Support/job-search/scheduler.off
+# Use scripts/morning_scheduler_off.command / morning_scheduler_on.command
 
 set -u
+
+mark_dir="${HOME}/Library/Application Support/job-search"
+mkdir -p "$mark_dir"
+
+# Manual runs via run_morning.command still work; only the schedule respects this.
+if [[ -f "${mark_dir}/scheduler.off" ]]; then
+  exit 0
+fi
 
 hour=$(date +%H)
 minute=$(date +%M)
@@ -13,8 +24,6 @@ if (( now < due )); then
   exit 0
 fi
 
-mark_dir="${HOME}/Library/Application Support/job-search"
-mkdir -p "$mark_dir"
 mark="${mark_dir}/started-$(date +%Y-%m-%d)"
 if [[ -f "$mark" ]]; then
   exit 0

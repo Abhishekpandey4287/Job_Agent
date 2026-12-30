@@ -22,11 +22,12 @@ class SmartRecruitersAdapter(JobSourceAdapter):
         if not companies:
             return []
 
+        per_company = max(3, max_results // max(len(companies), 1))
         jobs: List[RawJob] = []
+
         async with httpx.AsyncClient(timeout=25.0) as client:
             for company in companies:
-                if len(jobs) >= max_results:
-                    break
+                company_hits = 0
                 url = f"https://api.smartrecruiters.com/v1/companies/{company}/postings"
                 try:
                     resp = await client.get(url, params={"limit": 100})
@@ -37,6 +38,9 @@ class SmartRecruitersAdapter(JobSourceAdapter):
                     continue
 
                 for item in content:
+                    if company_hits >= per_company:
+                        break
+
                     title = item.get("name", "")
                     loc_data = item.get("location") or {}
                     full_loc = f"{loc_data.get('city', '')} {loc_data.get('country', '')}".strip()
@@ -50,7 +54,7 @@ class SmartRecruitersAdapter(JobSourceAdapter):
                     released = item.get("releasedDate")
                     if released:
                         try:
-                            posted = datetime.fromisoformat(released.replace("Z", "+00:00")).replace(tzinfo=None)
+                            posted = datetime.fromisoformat(released.replace("Z", "+00:00"))
                             verified = DateVerification.VERIFIED
                         except (ValueError, TypeError):
                             pass
@@ -70,7 +74,6 @@ class SmartRecruitersAdapter(JobSourceAdapter):
                         date_posted_verified=verified,
                         raw_data=item,
                     ))
-                    if len(jobs) >= max_results:
-                        break
+                    company_hits += 1
 
-        return jobs
+        return jobs[:max_results]

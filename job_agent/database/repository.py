@@ -2,13 +2,22 @@
 
 import hashlib
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime
 from typing import List, Optional
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import desc, func
+from sqlalchemy import case, desc, func
 
+from job_agent.config import get_settings
 from job_agent.database.models import AppConfig, JobRecord, PipelineRun, get_db_session
 from job_agent.schemas import ApplicationStatus, NormalizedJob
+
+
+def today_start_utc() -> datetime:
+    """The configured local midnight in the database's naive UTC format."""
+    local = datetime.now(ZoneInfo(get_settings().timezone))
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(UTC).replace(tzinfo=None)
 
 
 def generate_job_id(company: str, title: str, job_url: str, source_job_id: str = "") -> str:
@@ -32,12 +41,17 @@ class JobRepository:
     def get_by_job_id(self, job_id: str) -> Optional[JobRecord]:
         return self.session.query(JobRecord).filter(JobRecord.job_id == job_id).first()
 
-    def get_by_id(self, record_id: int) -> Optional[JobRecord]:
-        return self.session.query(JobRecord).filter(JobRecord.id == record_id).first()
-
     def upsert_job(self, job: NormalizedJob, **extra_fields) -> JobRecord:
         existing = self.get_by_job_id(job.job_id)
         if existing:
+            # Discovery and resume reruns may advance preparation, never undo user actions.
+            incoming = extra_fields.get("application_status")
+            if incoming in (ApplicationStatus.MATCHED, ApplicationStatus.RESUME_GENERATED):
+                allowed = {ApplicationStatus.DISCOVERED, ApplicationStatus.ANALYZING}
+                if incoming == ApplicationStatus.RESUME_GENERATED:
+                    allowed.add(ApplicationStatus.MATCHED)
+                if existing.application_status not in allowed:
+                    del extra_fields["application_status"]
             for field, value in extra_fields.items():
                 if hasattr(existing, field) and value is not None:
                     setattr(existing, field, value)
@@ -127,7 +141,7 @@ class JobRepository:
         return q.order_by(desc(JobRecord.match_score), desc(JobRecord.date_discovered)).offset(offset).limit(limit).all()
 
     def get_top_jobs_today(self, limit: int = 30) -> List[JobRecord]:
-        today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start = today_start_utc()
         return (
             self.session.query(JobRecord)
             .filter(JobRecord.date_discovered >= today_start)
@@ -138,17 +152,18 @@ class JobRepository:
         )
 
     def get_dashboard_stats(self) -> dict:
-        today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-        base = self.session.query(JobRecord)
-        return {
-            "jobs_found_today": base.filter(JobRecord.date_discovered >= today_start).count(),
-            "strong_matches": base.filter(JobRecord.match_score >= 80).count(),
-            "applications_ready": base.filter(JobRecord.application_status == "READY_TO_APPLY").count(),
-            "applications_submitted": base.filter(JobRecord.application_status == "APPLIED").count(),
-            "interviews": base.filter(JobRecord.application_status == "INTERVIEW").count(),
-            "rejections": base.filter(JobRecord.application_status == "REJECTED").count(),
-            "offers": base.filter(JobRecord.application_status == "OFFER").count(),
+        today_start = today_start_utc()
+        conditions = {
+            "jobs_found_today": JobRecord.date_discovered >= today_start,
+            "strong_matches": JobRecord.match_score >= 80,
+            "applications_ready": JobRecord.application_status == ApplicationStatus.READY_TO_APPLY,
+            "applications_submitted": JobRecord.application_status == ApplicationStatus.APPLIED,
+            "interviews": JobRecord.application_status == ApplicationStatus.INTERVIEW,
+            "rejections": JobRecord.application_status == ApplicationStatus.REJECTED,
+            "offers": JobRecord.application_status == ApplicationStatus.OFFER,
         }
+        counts = [func.count(case((condition, 1))) for condition in conditions.values()]
+        return dict(zip(conditions, self.session.query(*counts).one()))
 
     def save_pipeline_run(self, run: PipelineRun) -> PipelineRun:
         self.session.add(run)

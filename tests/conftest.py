@@ -13,10 +13,12 @@ from job_agent.profiles import ResumeProfile, load_profiles
 
 
 def _require_profile(profile_id: str) -> ResumeProfile:
-    for profile in load_profiles():
+    # Ignore .env agent flags so fixtures stay stable regardless of local toggles.
+    all_profiles = load_profiles(respect_agent_flags=False)
+    for profile in all_profiles:
         if profile.id.lower() == profile_id:
             return profile
-    available = ", ".join(p.id for p in load_profiles()) or "none"
+    available = ", ".join(p.id for p in all_profiles) or "none"
     pytest.skip(f"profile '{profile_id}' not found (available: {available})")
 
 

@@ -1,5 +1,6 @@
 """Shared role/location matching for all discovery adapters."""
 
+import re
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -26,9 +27,11 @@ INDIA_LOCATIONS = [
     "remote india", "india remote",
 ]
 
-INDIA_REMOTE_EXCLUDE = [
-    "us only", "usa only", "eu only", "europe only", "uk only", "canada only",
-]
+def matches_role_query(text: str, query: str) -> bool:
+    """Match focused terms, including short identifiers such as AI and ML."""
+    tokens = re.findall(r"[a-z0-9+#]+", query.lower())
+    terms = [t for t in tokens if t not in {"engineer", "developer", "software", "senior", "junior"}]
+    return any(re.search(rf"(?<!\w){re.escape(t)}(?!\w)", text.lower()) for t in terms or tokens)
 
 
 def matches_track(title: str, description: str = "", query: str = "") -> bool:
@@ -57,6 +60,11 @@ def should_include_ats_job(
 
 
 def matches_location(location: str, description: str, target: str) -> bool:
+    from job_agent.discovery.india_eligibility import (
+        is_india_location,
+        remote_open_to_india,
+    )
+
     combined = f"{location} {description}".lower().strip()
     target_l = target.lower()
 
@@ -65,17 +73,16 @@ def matches_location(location: str, description: str, target: str) -> bool:
 
     if any(m in combined for m in MUMBAI_LOCATIONS):
         return target_l in ("mumbai", "navi mumbai", "thane", "mumbai metropolitan region", "remote", "india", "")
-    if any(i in combined for i in INDIA_LOCATIONS):
+    if any(i in combined for i in INDIA_LOCATIONS) or is_india_location(location, description):
         return True
     if "remote" in combined:
-        return _remote_india_ok(combined)
+        return remote_open_to_india(
+            location=location,
+            description=description,
+            require_explicit_remote_signal=False,
+            is_remote=True,
+        )
     return False
-
-
-def _remote_india_ok(text: str) -> bool:
-    if any(ex in text for ex in INDIA_REMOTE_EXCLUDE):
-        return "india" in text or "worldwide" in text or "anywhere" in text
-    return any(s in text for s in ["worldwide", "anywhere", "global", "india", "remote"])
 
 
 def within_hours(dt: Optional[datetime], hours: int) -> bool:

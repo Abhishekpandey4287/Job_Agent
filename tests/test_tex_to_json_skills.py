@@ -24,16 +24,15 @@ def test_backend_skills_ignore_macro_docs():
     skills = _extract_skills(tex)
     assert "Label" not in skills
     assert list(skills.keys()) == [
-        "Languages",
-        "Frameworks",
-        "APIs & Integration",
+        "Backend",
+        "Frontend",
         "Databases",
         "Cloud & DevOps",
-        "Testing & Build",
-        "Core Concepts",
+        "Testing & Concepts",
     ]
     assert skills["Databases"][2] == "Redis (Streams, caching, rate limiting)"
-    assert skills["Cloud & DevOps"][-1] == "GitHub Actions"
+    assert "GitHub Actions" in skills["Cloud & DevOps"]
+    assert "Azure DevOps" in skills["Cloud & DevOps"]
 
 
 def test_backend_master_resume_roundtrip_skills():

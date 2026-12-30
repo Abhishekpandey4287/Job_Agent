@@ -7,6 +7,7 @@ import httpx
 
 from job_agent.config import get_settings
 from job_agent.discovery.base import JobSourceAdapter
+from job_agent.discovery.keywords import matches_role_query
 from job_agent.schemas import DateVerification, RawJob
 
 
@@ -37,19 +38,13 @@ class RemotiveAdapter(JobSourceAdapter):
 
         all_jobs_data = await self._fetch_all()
         jobs: List[RawJob] = []
-        query_lower = query.lower()
-        keywords = [
-            "android", "mobile", "kotlin", "java", "backend", "spring boot",
-            "springboot", "microservices",
-        ]
-
         for item in all_jobs_data:
             title = item.get("title", "")
             category = item.get("category", "")
             tags = " ".join(item.get("tags", []))
 
             combined = f"{title} {category} {tags}".lower()
-            if not any(k in combined for k in keywords):
+            if query and query != "*" and not matches_role_query(combined, query):
                 continue
 
             candidate_location = item.get("candidate_required_location", "")

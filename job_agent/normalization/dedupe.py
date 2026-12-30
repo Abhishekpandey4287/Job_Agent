@@ -3,22 +3,13 @@
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Set, Tuple
-from urllib.parse import urlparse
+from typing import Dict, List, Set
 
 from job_agent.logging_config import get_logger
+from job_agent.normalization.urls import canonical_job_url
 from job_agent.schemas import DateVerification, NormalizedJob
 
 logger = get_logger(__name__)
-
-
-def _canon_url(url: str) -> str:
-    if not url:
-        return ""
-    parsed = urlparse(url.lower().strip())
-    path = parsed.path.rstrip("/")
-    # Drop tracking query; keep identity query keys
-    return f"{parsed.netloc}{path}"
 
 
 def _norm_company(name: str) -> str:
@@ -43,7 +34,7 @@ def _norm_location(loc: str) -> str:
         if "india" in l:
             return "remote-india"
         return "remote"
-    for city in ("mumbai", "thane", "navi mumbai", "pune", "bengaluru", "bangalore",
+    for city in ("navi mumbai", "mumbai", "thane", "pune", "bengaluru", "bangalore",
                  "hyderabad", "chennai", "delhi", "noida", "gurgaon", "gurugram"):
         if city in l:
             return "bangalore" if city == "bengaluru" else city
@@ -75,6 +66,7 @@ def deduplicate_jobs_aggressive(jobs: List[NormalizedJob]) -> List[NormalizedJob
     Merges source names into job.relevance_reason prefix when collapsing.
     """
     by_id: Dict[str, NormalizedJob] = {}
+    aliases: dict[str, str] = {}  # merged job_id -> original group
     by_url: Dict[str, str] = {}  # url -> job_id
     by_fuzzy: Dict[str, str] = {}  # fuzzy -> job_id
     sources_map: Dict[str, Set[str]] = {}
@@ -89,19 +81,20 @@ def deduplicate_jobs_aggressive(jobs: List[NormalizedJob]) -> List[NormalizedJob
     )
 
     for job in sorted_jobs:
-        sources_map.setdefault(job.job_id, set()).add(job.source)
-        url_key = _canon_url(job.job_url) or _canon_url(job.application_url)
+        url_key = canonical_job_url(job.job_url) or canonical_job_url(job.application_url)
         fuzzy = _fuzzy_key(job)
 
-        existing_id = None
-        if job.job_id in by_id:
-            existing_id = job.job_id
-        elif url_key and url_key in by_url:
-            existing_id = by_url[url_key]
-        elif fuzzy and fuzzy in by_fuzzy:
-            existing_id = by_fuzzy[fuzzy]
+        # Two requisitions on the same portal can have identical role details.
+        if "?" in url_key:
+            fuzzy = f"{fuzzy}|{url_key}"
+
+        existing_id = aliases.get(job.job_id)
+        if existing_id is None:
+            existing_id = by_url.get(url_key, by_fuzzy.get(fuzzy))
 
         if existing_id is None:
+            aliases[job.job_id] = job.job_id
+            sources_map[job.job_id] = {job.source}
             by_id[job.job_id] = job
             if url_key:
                 by_url[url_key] = job.job_id
@@ -112,11 +105,12 @@ def deduplicate_jobs_aggressive(jobs: List[NormalizedJob]) -> List[NormalizedJob
         # Merge into existing
         existing = by_id[existing_id]
         sources_map[existing_id].add(job.source)
-        sources_map[existing_id].update(sources_map.get(job.job_id, set()))
+        aliases[job.job_id] = existing_id
         winner = _prefer(existing, job)
         # Keep richer description
-        if len(job.description or "") > len(winner.description or ""):
-            winner.description = job.description
+        other = existing if winner is job else job
+        if len(other.description or "") > len(winner.description or ""):
+            winner.description = other.description
         if job.application_url and "greenhouse" in job.application_url.lower():
             winner.application_url = job.application_url
         by_id[existing_id] = winner

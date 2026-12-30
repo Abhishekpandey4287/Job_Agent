@@ -1,19 +1,13 @@
 """Public-web referral profile research (no LinkedIn login / CDP scraping).
 
-Finds publicly indexed LinkedIn profile URLs via search engines and
-company/public pages. Does not bypass auth, CAPTCHA, or rate limits.
+Builds referral messages and Excel/Markdown exports from curated + Hunter contacts.
 """
 
 from __future__ import annotations
 
-import asyncio
-import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from typing import List, Tuple
 
-import httpx
-from bs4 import BeautifulSoup
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -25,41 +19,6 @@ logger = get_logger(__name__)
 MAX_NOTE_CHARS = 250
 MAX_PROFILES_PER_COMPANY = 3
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "en-US,en;q=0.9",
-}
-
-ROLE_SEARCH_TERMS: Dict[str, List[str]] = {
-    "ANDROID": [
-        "Android Engineer",
-        "Senior Android Developer",
-        "Mobile Engineer",
-        "Engineering Manager Android",
-        "Technical Recruiter Android",
-    ],
-    "BACKEND": [
-        "Backend Engineer",
-        "Java Developer",
-        "Staff Backend Engineer",
-        "Engineering Manager",
-        "Technical Recruiter",
-    ],
-    "HYBRID": [
-        "Full Stack Engineer",
-        "Software Engineer",
-        "Engineering Manager",
-        "Technical Recruiter",
-    ],
-    "DEFAULT": [
-        "Software Engineer",
-        "Engineering Manager",
-        "Technical Recruiter",
-    ],
-}
 
 ENGINEER_HINTS = [
     "android", "mobile", "kotlin", "ios", "backend", "java", "spring",
@@ -75,7 +34,6 @@ RECRUITER_HINTS = [
     "recruiter", "talent acquisition", "talent partner", "talent",
     "hiring", "sourcer", "people partner",
 ]
-FORMER_HINTS = ["former", "ex-", "previously at", "past experience"]
 
 
 @dataclass
@@ -139,76 +97,6 @@ def _priority_for_title(title: str) -> Tuple[int, str]:
     return 4, "Other"
 
 
-def _looks_former(text: str) -> bool:
-    return any(h in text.lower() for h in FORMER_HINTS)
-
-
-def _clean_name(name: str) -> str:
-    name = re.sub(r"\s*\|.*$", "", name)
-    name = re.sub(r"\s*[-–—].*$", "", name)
-    name = re.sub(r"\s+on LinkedIn.*$", "", name, flags=re.I)
-    name = re.sub(r"\s+", " ", name).strip()
-    # Drop generic titles that leaked into name
-    if len(name) > 60 or "linkedin" in name.lower():
-        return ""
-    return name
-
-
-def _extract_linkedin_url(href: str) -> Optional[str]:
-    if not href:
-        return None
-    if "uddg=" in href:
-        qs = parse_qs(urlparse(href).query)
-        if "uddg" in qs:
-            href = unquote(qs["uddg"][0])
-    if href.startswith("//"):
-        href = "https:" + href
-    if "linkedin.com/in/" not in href.lower():
-        return None
-    # Normalize
-    m = re.search(r"(https?://(?:[a-z]+\.)?linkedin\.com/in/[A-Za-z0-9_%\-]+)", href, re.I)
-    if not m:
-        return None
-    return m.group(1).rstrip("/")
-
-
-def _parse_snippet_person(title: str, snippet: str, company: str) -> Tuple[str, str]:
-    """Best-effort name + role from public search snippet."""
-    combined = f"{title} {snippet}"
-    name = ""
-    # Common pattern: "Name - Title at Company | LinkedIn"
-    m = re.match(
-        r"^([A-Za-z][A-Za-z.'\-]+(?:\s+[A-Za-z][A-Za-z.'\-]+){0,3})\s*[-–—|]\s*(.+)$",
-        title.strip(),
-    )
-    if m:
-        name = _clean_name(m.group(1))
-        role_part = m.group(2)
-        role_part = re.split(r"\bat\b|\||LinkedIn", role_part, maxsplit=1, flags=re.I)[0].strip()
-        return name, role_part[:120]
-
-    # "Name | LinkedIn"
-    m2 = re.match(r"^([A-Za-z][A-Za-z.'\-]+(?:\s+[A-Za-z][A-Za-z.'\-]+){0,3})\s*\|", title)
-    if m2:
-        name = _clean_name(m2.group(1))
-
-    role = ""
-    for hint_list in (ENGINEER_HINTS, MANAGER_HINTS, RECRUITER_HINTS):
-        for h in hint_list:
-            if h in combined.lower():
-                # Grab a short phrase around the hint
-                idx = combined.lower().find(h)
-                role = combined[max(0, idx - 10): idx + len(h) + 40]
-                role = re.sub(r"\s+", " ", role).strip(" -|.,")
-                break
-        if role:
-            break
-
-    if not role:
-        role = f"Professional at {company}"
-    return name or "LinkedIn Profile", role[:120]
-
-
 def _trim_message(msg: str) -> str:
     msg = " ".join(msg.split())
     if len(msg) <= MAX_NOTE_CHARS:
@@ -231,6 +119,11 @@ def build_referral_message(
     if len(job_short) > 40:
         job_short = job_short[:37] + "..."
 
+    if role_key == "DEFAULT":
+        return _trim_message(
+            f"Hi {first}, I’m applying for {job_short} at {company}. "
+            "Would you be open to referring me if my background fits the role? Thanks!"
+        )
     company_l = company.lower()
     if role_key == "ANDROID":
         skill_bit = "Kotlin & Jetpack Compose"
@@ -291,215 +184,6 @@ def build_why(current_role: str, company: str, job_title: str, priority_label: s
             f"for {job_title}."
         )
     return f"Publicly listed professional related to {company}; may be relevant to {job_title}."
-
-
-class PublicWebReferralResearcher:
-    """Research referral candidates via public search engines only."""
-
-    def __init__(self, delay_s: float = 1.8):
-        self.delay_s = delay_s
-        self._seen_urls: set[str] = set()
-        self._consecutive_search_fails = 0
-
-    async def research_companies(self, jobs: List[TargetJob]) -> List[CompanyResearchResult]:
-        # Deduplicate by company (keep highest match / first role)
-        by_company: Dict[str, TargetJob] = {}
-        for job in jobs:
-            key = job.company.strip().lower()
-            if key not in by_company:
-                by_company[key] = job
-            else:
-                existing = by_company[key]
-                if job.match_score > existing.match_score:
-                    by_company[key] = job
-
-        results: List[CompanyResearchResult] = []
-        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, headers=HEADERS) as client:
-            for job in by_company.values():
-                logger.info("referral_research_start", company=job.company, role=job.role_category)
-                result = await self._research_one(client, job)
-                results.append(result)
-                await asyncio.sleep(self.delay_s)
-        return results
-
-    async def _research_one(
-        self, client: httpx.AsyncClient, job: TargetJob
-    ) -> CompanyResearchResult:
-        role_key = _role_key(job.role_category)
-        terms = ROLE_SEARCH_TERMS.get(role_key, ROLE_SEARCH_TERMS["DEFAULT"])
-        candidates: List[ReferralProfile] = []
-        seen_local: set[str] = set()
-
-        queries = [
-            f'site:linkedin.com/in "{job.company}" "{term}"'
-            for term in terms[:4]
-        ]
-        queries.append(f'site:linkedin.com/in "{job.company}" "{job.job_title.split(",")[0][:40]}"')
-        queries.append(f'"{job.company}" Android Engineer LinkedIn')
-        if role_key == "BACKEND":
-            queries.append(f'"{job.company}" Backend Engineer LinkedIn')
-
-        for q in queries:
-            if len(candidates) >= MAX_PROFILES_PER_COMPANY:
-                break
-            if self._consecutive_search_fails >= 5:
-                logger.warning("referral_search_circuit_breaker")
-                break
-
-            hits = await self._search(client, q)
-            await asyncio.sleep(self.delay_s)
-
-            for hit in hits:
-                url = hit["url"]
-                url_key = url.lower().rstrip("/")
-                if url_key in seen_local or url_key in self._seen_urls:
-                    continue
-
-                title = hit.get("title", "")
-                snippet = hit.get("snippet", "")
-                blob = f"{title} {snippet} {url}".lower()
-
-                # Soft company presence check
-                company_token = job.company.lower().split()[0]
-                if len(company_token) >= 4 and company_token not in blob and job.company.lower() not in blob:
-                    # Still allow if LinkedIn URL found from company-scoped query
-                    if f'"{job.company}"' not in q and job.company.lower() not in q.lower():
-                        continue
-
-                if _looks_former(blob):
-                    continue
-
-                name, role = _parse_snippet_person(title, snippet, job.company)
-                if not name:
-                    continue
-
-                # Prefer relevant titles
-                prio_rank, prio_label = _priority_for_title(f"{role} {title} {snippet}")
-                if prio_rank > 3 and role_key == "ANDROID":
-                    # Skip clearly unrelated if we already have some
-                    if len(candidates) >= 1 and not any(
-                        h in f"{role} {title}".lower() for h in ENGINEER_HINTS + MANAGER_HINTS + RECRUITER_HINTS
-                    ):
-                        continue
-
-                msg = build_referral_message(
-                    name, role, job.company, job.job_title, job.role_category, prio_label
-                )
-                why = build_why(role, job.company, job.job_title, prio_label)
-
-                profile = ReferralProfile(
-                    company=job.company,
-                    role_category=job.role_category,
-                    person=name,
-                    current_role=role or "Role not confirmed from public snippet",
-                    linkedin_url=url,
-                    why=why,
-                    message=msg,
-                    characters=len(msg),
-                    priority=prio_label,
-                    job_title=job.job_title,
-                    verified=company_token in blob or job.company.lower() in blob,
-                )
-                seen_local.add(url_key)
-                self._seen_urls.add(url_key)
-                candidates.append(profile)
-
-        # Rank: priority 1 > 2 > 3, verified first
-        candidates.sort(key=lambda p: (_priority_for_title(p.current_role)[0], not p.verified, p.person))
-        selected = candidates[:MAX_PROFILES_PER_COMPANY]
-
-        # Pad with explicit missing markers (as separate rows later)
-        notes = ""
-        if len(selected) < MAX_PROFILES_PER_COMPANY:
-            notes = (
-                f"Only {len(selected)} publicly verifiable profile(s) found; "
-                f"did not pad with random employees."
-            )
-
-        return CompanyResearchResult(
-            company=job.company,
-            role_category=job.role_category,
-            job_title=job.job_title,
-            profiles=selected,
-            notes=notes,
-            job_id=job.job_id,
-            job_url=job.job_url,
-        )
-
-    async def _search(self, client: httpx.AsyncClient, query: str) -> List[dict]:
-        # Try DuckDuckGo HTML, then Bing HTML
-        hits = await self._search_ddg(client, query)
-        if hits:
-            self._consecutive_search_fails = 0
-            return hits
-        hits = await self._search_bing(client, query)
-        if hits:
-            self._consecutive_search_fails = 0
-            return hits
-        self._consecutive_search_fails += 1
-        return []
-
-    async def _search_ddg(self, client: httpx.AsyncClient, query: str) -> List[dict]:
-        try:
-            resp = await client.post(
-                "https://html.duckduckgo.com/html/",
-                data={"q": query},
-            )
-            if resp.status_code == 202:
-                logger.warning("ddg_rate_limited", query=query[:60])
-                return []
-            if resp.status_code != 200:
-                return []
-            return self._parse_ddg(resp.text)
-        except httpx.HTTPError as e:
-            logger.warning("ddg_failed", error=str(e) or type(e).__name__)
-            return []
-
-    def _parse_ddg(self, html: str) -> List[dict]:
-        soup = BeautifulSoup(html, "lxml")
-        hits = []
-        for result in soup.select(".result, .web-result, .results_links"):
-            a = result.select_one("a.result__a, a.result-link, h2 a")
-            if not a:
-                continue
-            href = a.get("href", "")
-            url = _extract_linkedin_url(href)
-            if not url:
-                continue
-            title = a.get_text(" ", strip=True)
-            sn = result.select_one(".result__snippet, .result-snippet, a.result__snippet")
-            snippet = sn.get_text(" ", strip=True) if sn else ""
-            hits.append({"url": url, "title": title, "snippet": snippet})
-        return hits
-
-    async def _search_bing(self, client: httpx.AsyncClient, query: str) -> List[dict]:
-        try:
-            resp = await client.get(
-                "https://www.bing.com/search",
-                params={"q": query, "count": "10"},
-            )
-            if resp.status_code != 200:
-                return []
-            return self._parse_bing(resp.text)
-        except httpx.HTTPError as e:
-            logger.warning("bing_failed", error=str(e) or type(e).__name__)
-            return []
-
-    def _parse_bing(self, html: str) -> List[dict]:
-        soup = BeautifulSoup(html, "lxml")
-        hits = []
-        for li in soup.select("li.b_algo"):
-            a = li.select_one("h2 a")
-            if not a:
-                continue
-            url = _extract_linkedin_url(a.get("href", ""))
-            if not url:
-                continue
-            title = a.get_text(" ", strip=True)
-            sn = li.select_one(".b_caption p, .b_algoSlug")
-            snippet = sn.get_text(" ", strip=True) if sn else ""
-            hits.append({"url": url, "title": title, "snippet": snippet})
-        return hits
 
 
 def load_jobs_from_excel(path) -> List[TargetJob]:

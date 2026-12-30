@@ -2,5 +2,10 @@
   "id": "android",
   "label": "Android",
   "priority": 1,
-  "aliases": ["ANDROID", "Mobile", "Kotlin"]
+  "aliases": [
+    "ANDROID",
+    "Mobile",
+    "Kotlin"
+  ],
+  "enabled": false
 }

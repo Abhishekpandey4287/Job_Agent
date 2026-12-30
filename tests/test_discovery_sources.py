@@ -110,5 +110,5 @@ def test_web_search_job_url_patterns():
     adapter = WebSearchJobsAdapter()
     assert adapter._is_job_url("https://boards.greenhouse.io/acme/jobs/12345")
     assert adapter._is_job_url("https://www.hirist.com/j/android-jobs-in-mumbai")
-    assert adapter._is_job_url("https://www.shine.com/job-search/android-jobs-in-mumbai")
+    assert adapter._is_job_url("https://www.timesjobs.com/job-detail/android-developer")
     assert not adapter._is_job_url("https://example.com/blog/hiring-tips")

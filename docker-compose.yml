@@ -1,0 +1,146 @@
+# Portable Job Agent Platform — free/OSS Docker Compose stack.
+# Develop locally first. Compose alone is not public hosting while your Mac is off.
+#
+# Usage:
+#   cp .env.platform.example .env.platform
+#   docker compose --env-file .env.platform up --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-jobagent}
+      POSTGRES_USER: ${POSTGRES_USER:-jobagent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-postgres-password-before-deployment}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Not published to host — internal jobnet only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-jobagent} -d ${POSTGRES_DB:-jobagent}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    networks:
+      - jobnet
+
+  browser-worker:
+    build:
+      context: ./platform/browser-worker
+    environment:
+      PLAYWRIGHT_PORT: "3000"
+    # Internal only — never publish 3000 to the host
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:3000/"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    shm_size: "1gb"
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    networks:
+      - jobnet
+
+  python-worker:
+    build:
+      context: .
+      dockerfile: platform/python_worker/Dockerfile
+    env_file:
+      - .env.platform
+    environment:
+      WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET:-change-me-worker-shared-secret-before-deployment}
+      WORKER_ID: python-worker-1
+      CLOUD_BROWSER_ENABLED: "true"
+      BRAVE_BROWSER_ENABLED: "false"
+      BROWSER_WS_ENDPOINT: ws://browser-worker:3000/
+      DATABASE_URL: sqlite:////app/data/job_agent.db
+      OUTPUT_DIR: /app/output
+      LOG_DIR: /app/logs
+      RESUME_PROFILES_DIR: /app/data/resume/profiles
+      ENFORCE_STRONG_SECRETS: ${ENFORCE_STRONG_SECRETS:-false}
+    volumes:
+      - ./data:/app/data
+      - ./output:/app/output
+      - ./logs:/app/logs
+    # Internal only — never publish 8090 to the host
+    depends_on:
+      browser-worker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8090/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    networks:
+      - jobnet
+
+  backend:
+    build:
+      context: ./platform/backend
+    env_file:
+      - .env.platform
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-jobagent}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-jobagent}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-change-me-postgres-password-before-deployment}
+      WORKER_BASE_URL: http://python-worker:8090
+      WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET:-change-me-worker-shared-secret-before-deployment}
+      JWT_SECRET: ${JWT_SECRET:-change-me-jwt-secret-before-deployment}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me-admin-password-before-deployment}
+      ENFORCE_STRONG_SECRETS: ${ENFORCE_STRONG_SECRETS:-false}
+      AGENT_DATA_DIR: /app/data
+      AGENT_OUTPUT_DIR: /app/output
+      AGENT_LOG_DIR: /app/logs
+    volumes:
+      # RW for allowlisted file/profile uploads; Spring must never write SQLite
+      - ./data:/app/data
+      - ./output:/app/output
+      - ./logs:/app/logs
+    ports:
+      - "${BACKEND_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      python-worker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - jobnet
+
+  frontend:
+    build:
+      context: ./platform/frontend
+      args:
+        VITE_API_BASE: ${VITE_API_BASE:-/api}
+    ports:
+      - "${FRONTEND_PORT:-5174}:80"
+    depends_on:
+      - backend
+    networks:
+      - jobnet
+
+volumes:
+  pgdata:
+
+networks:
+  jobnet:
+    driver: bridge

@@ -1,9 +1,7 @@
 """Test Excel export."""
 
 from datetime import datetime
-from pathlib import Path
 
-import pytest
 from openpyxl import load_workbook
 
 from job_agent.export.excel_exporter import ExcelExporter

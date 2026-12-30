@@ -145,7 +145,7 @@ def _extract_contact(tex: str) -> ContactInfo:
     if m:
         email = m.group(1).strip()
 
-    phone = "+91 70459 33043"
+    phone = ""
     m = re.search(r"\+91[\\,\s]*\d[\d\\,\s]{8,}", tex)
     if m:
         phone = re.sub(r"[\\\s,]+", " ", m.group(0)).strip()
@@ -166,19 +166,28 @@ def _extract_contact(tex: str) -> ContactInfo:
     if m:
         portfolio = m.group(1)
 
-    name = "Abhishek Pandey"
+    name = ""
     m = re.search(r"\\bfseries\\color\{NavyTx\}\s*([A-Z][A-Z\s]+)\\", tex)
     if m:
         name = re.sub(r"\s+", " ", m.group(1)).strip().title()
 
+    if not name:
+        m = re.search(r"\\(?:author|name)\{([^{}]+)\}|pdfauthor\s*=\s*\{([^{}]+)\}", tex)
+        if m:
+            name = _strip_latex(m.group(1) or m.group(2))
+    if not email:
+        m = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", tex)
+        if m:
+            email = m.group(0)
+
     return ContactInfo(
         name=name,
-        email=email or "abhishekvpandeyxyz@gmail.com",
+        email=email,
         phone=phone,
         linkedin=linkedin,
         github=github,
         portfolio=portfolio,
-        location="Mumbai, India",
+        location="Mumbai, India" if "Mumbai, India" in tex else "",
     )
 
 
@@ -203,7 +212,7 @@ def _extract_skills(tex: str) -> Dict[str, List[str]]:
     """
     skills: Dict[str, List[str]] = {}
     section = re.search(
-        r"\\section\{Technical Skills\}(.*?)(?=\\section\{|\Z)",
+        r"\\section\*?\{(?:Technical )?Skills\}(.*?)(?=\\section\*?\{|\\end\{document\}|\Z)",
         tex,
         re.S,
     )
@@ -229,6 +238,14 @@ def _extract_skills(tex: str) -> Dict[str, List[str]]:
         items = _split_tech(sm.group(2))
         if items:
             skills[cat] = items
+    if section and not skills:
+        for row in re.split(r"\\\\|\n", body):
+            line = _strip_latex(row).strip()
+            if not line:
+                continue
+            label, separator, items = line.partition(":")
+            category = label.strip() if separator else "Skills"
+            skills.setdefault(category, []).extend(_split_tech(items if separator else line))
     return skills
 
 
@@ -319,7 +336,7 @@ def _estimate_years(profile: str) -> float:
     m = re.search(r"(\d+(?:\.\d+)?)\s*years?\s+of\s+experience", profile, re.I)
     if m:
         return float(m.group(1))
-    return 2.0
+    return 0.0
 
 
 def tex_to_master_resume(tex: str) -> MasterResume:
@@ -357,16 +374,7 @@ def tex_to_master_resume(tex: str) -> MasterResume:
     skills = _extract_skills(tex)
     certs = _extract_certifications(tex)
 
-    education = [
-        Education(
-            institution="Dr. JJ Magdum College of Engineering",
-            degree="B.Tech",
-            field="Computer Science & Engineering",
-            start_year="2020",
-            end_year="2024",
-            gpa="8.54 / 10",
-        )
-    ]
+    education = []
     em = re.search(
         r"\\bn\{(Dr\.?.*?College[^}]*)\}.*?B\.Tech,\s*([^\\|]+).*?\\bn\{([^}]*)\}.*?(\d{4})\s*[-–]\s*(\d{4})",
         tex,

@@ -6,7 +6,6 @@ that may not appear in portal-only searches.
 
 import asyncio
 import re
-from datetime import datetime
 from typing import List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -45,7 +44,6 @@ JOB_URL_PATTERNS = [
     r"glassdoor\.com/job-listing",
     r"hirist\.com/j/",
     r"iimjobs\.com/j/",
-    r"shine\.com/job-search",
     r"timesjobs\.com/job-detail",
     r"timesjobs\.com/candidate/job-search",
 ]
@@ -72,7 +70,7 @@ INTERNET_SEARCH_QUERIES = [
     'backend engineer Hyderabad India site:ashbyhq.com',
     'remote android developer India eligible',
     'android developer Mumbai site:hirist.com OR site:iimjobs.com',
-    'java developer India site:shine.com OR site:timesjobs.com',
+    'java developer India site:timesjobs.com OR site:naukri.com',
 ]
 
 LINK_SELECTORS = (
@@ -102,7 +100,7 @@ class WebSearchJobsAdapter(JobSourceAdapter):
         search_q = f'"{query}" "{location}" India jobs careers hiring apply'
         return await self._search_query(search_q, location, max_results)
 
-    async def search_internet(self, max_total: int = 150) -> tuple[List[RawJob], List[str]]:
+    async def search_internet(self, max_total: int = 150, *, queries: list[str] | None = None) -> tuple[List[RawJob], List[str]]:
         """Run broad internet search queries independent of registry loop."""
         if not self.enabled:
             self.last_status = "DISABLED"
@@ -110,14 +108,15 @@ class WebSearchJobsAdapter(JobSourceAdapter):
 
         all_jobs: List[RawJob] = []
         errors: List[str] = []
-        queries = list(INTERNET_SEARCH_QUERIES)
-        settings = get_settings()
-        for role in settings.target_roles[:6]:
-            for loc in ["Mumbai", "India", "Remote"]:
-                queries.append(
-                    f'"{role}" "{loc}" careers jobs apply '
-                    f"site:greenhouse.io OR site:lever.co OR site:ashbyhq.com"
-                )
+        if queries is None:
+            queries = list(INTERNET_SEARCH_QUERIES)
+            settings = get_settings()
+            for role in settings.target_roles[:6]:
+                for loc in ["Mumbai", "India", "Remote"]:
+                    queries.append(
+                        f'"{role}" "{loc}" careers jobs apply '
+                        f"site:greenhouse.io OR site:lever.co OR site:ashbyhq.com"
+                    )
 
         seen_queries: set[str] = set()
         consecutive_failures = 0
@@ -330,8 +329,6 @@ class WebSearchJobsAdapter(JobSourceAdapter):
             return "hirist"
         if "iimjobs.com" in url:
             return "iimjobs"
-        if "shine.com" in url:
-            return "shine"
         if "timesjobs.com" in url:
             return "timesjobs"
         if "careers" in url:

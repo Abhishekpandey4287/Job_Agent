@@ -122,3 +122,70 @@ def test_same_day_file_is_not_used_as_its_own_history(tmp_path):
 
     assert report.workbooks == []
     assert report.kept == rows
+
+
+def test_already_listed_matches_application_url_only(tmp_path):
+    previous = tmp_path / "2026-10-01" / "android_backend_jobs_2026-10-01.xlsx"
+    _write_history(
+        previous,
+        [
+            (
+                "Android Engineer",
+                "Acme",
+                "99",
+                "https://boards.greenhouse.io/acme/jobs/99",
+                "DISCOVERED",
+            ),
+        ],
+    )
+    # Same company, title, and job id — different application URL → keep
+    different_url = _row(_job(
+        title="Android Engineer",
+        company="Acme",
+        source_job_id="99",
+        job_url="https://other.example/listing-99",
+        application_url="https://other.example/listing-99",
+    ))
+    # Different company/title/id — same application URL → drop as already listed
+    same_url = _row(_job(
+        title="Mobile Engineer",
+        company="Other Co",
+        source_job_id="totally-different",
+        job_url="https://boards.greenhouse.io/acme/jobs/99",
+        application_url="https://boards.greenhouse.io/acme/jobs/99",
+    ))
+
+    report = exclude_known_jobs([different_url, same_url], tmp_path)
+
+    assert report.removed_seen == 1
+    assert report.removed_applied == 0
+    assert len(report.kept) == 1
+    assert report.kept[0][0].job.company == "Acme"
+    assert report.kept[0][0].job.application_url == "https://other.example/listing-99"
+
+
+def test_listing_ids_tracking_and_status_priority(tmp_path):
+    url = "https://example.com/viewjob?jk=abc"
+    _write_history(tmp_path / "old.xlsx", [
+        ("Dev", "Co", "", url, "DISCOVERED"),
+        ("Dev", "Co", "", url + "&utm_source=mail", "APPLIED"),
+    ])
+    new = _row(_job(application_url=url + "2"))
+    same = _row(_job(application_url="", job_url=url + "&ref=web"))
+    report = exclude_known_jobs([new, same], tmp_path)
+    assert report.kept == [new]
+    assert report.removed_applied == 1
+
+
+def test_zero_cooldown_means_forever(tmp_path, monkeypatch):
+    import os
+
+    from job_agent.config import get_settings
+
+    path = tmp_path / "old.xlsx"
+    _write_history(path, [("Dev", "Co", "", _job().job_url, "APPLIED")])
+    os.utime(path, (1, 1))
+    rows = [_row(_job())]
+    assert exclude_known_jobs(rows, tmp_path, rules=HistoryRules()).kept == rows
+    monkeypatch.setattr(get_settings(), "company_cooldown_days", 0)
+    assert exclude_known_jobs(rows, tmp_path).removed_applied == 1

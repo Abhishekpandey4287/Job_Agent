@@ -10,7 +10,6 @@ do NOT disqualify.
 from __future__ import annotations
 
 import re
-from typing import Optional
 
 # Title-primary roles we never treat as Android-profile matches.
 _EXCLUDED_PRIMARY_TITLE = re.compile(
@@ -181,12 +180,3 @@ def is_kotlin_android_role(title: str, description: str = "") -> bool:
         return True
 
     return False
-
-
-def android_mismatch_reason(title: str, description: str = "") -> Optional[str]:
-    """Human-readable reject reason, or None if allowed."""
-    if is_kotlin_android_role(title, description):
-        return None
-    if is_excluded_cross_platform_primary(title, description):
-        return "primary stack is Flutter/RN/React/iOS/other non-Android"
-    return "no Kotlin/Android/KMP primary-stack signal"

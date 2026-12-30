@@ -1,6 +1,7 @@
 # Environment
 .env
 .env.local
+.env.platform
 *.env
 
 # Python
@@ -67,3 +68,7 @@ htmlcov/
 credentials.json
 *.pem
 *.key
+
+# Platform build output
+platform/backend/target/
+platform/frontend/dist/

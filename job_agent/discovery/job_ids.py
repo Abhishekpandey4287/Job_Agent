@@ -55,6 +55,22 @@ def _is_company_ats_source(source: str) -> bool:
     return any(src.startswith(prefix) or f"{prefix}:" in src for prefix in _COMPANY_ATS_SOURCES)
 
 
+def is_ats_source(source: str) -> bool:
+    """True when the adapter source is a company ATS (Greenhouse, Lever, Ashby, …)."""
+    return _is_company_ats_source(source)
+
+
+def job_looks_like_ats(*, job_url: str = "", application_url: str = "") -> bool:
+    """True when a URL matches a known company-ATS host pattern."""
+    for url in ((job_url or "").strip(), (application_url or "").strip()):
+        if not url:
+            continue
+        for pattern in _ATS_URL_PATTERNS:
+            if re.search(pattern, url, re.I):
+                return True
+    return False
+
+
 def extract_company_reference_id(
     *,
     source: str = "",

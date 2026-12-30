@@ -29,7 +29,7 @@ DEFAULT_SEARCH_MATRIX = [
 # Portals that often show CAPTCHA — skip remaining queries after block
 CAPTCHA_SENSITIVE_PORTALS = frozenset({
     "indeed", "instahyre", "wellfound", "glassdoor", "foundit",
-    "hirist", "iimjobs", "cutshort", "shine", "timesjobs",
+    "hirist", "iimjobs", "cutshort", "timesjobs",
 })
 
 
@@ -49,10 +49,10 @@ class BraveBrowserAdapter(JobSourceAdapter):
         self.enabled = settings.brave_browser_enabled
         self.portals = [
             p for p in (settings.brave_portals_list or [
-                "indeed", "glassdoor", "shine", "wellfound", "naukri", "hirist",
+                "indeed", "glassdoor", "wellfound", "naukri", "hirist",
                 "foundit", "timesjobs", "cutshort", "instahyre", "iimjobs",
             ])
-            if p.lower() not in ("linkedin",)
+            if p.lower() not in ("linkedin", "shine")
         ]
 
     async def health_check(self) -> bool:

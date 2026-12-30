@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List
 
 
 @dataclass
@@ -25,10 +25,8 @@ class SourceStats:
         self.blocked_reason = reason
         self.stage = "security_challenge"
 
-    def mark_failed(self, stage: str, error: str) -> None:
-        self.status = "FAILED"
-        self.stage = stage
-        self.error = error
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 class DiscoveryStatsCollector:
@@ -42,6 +40,37 @@ class DiscoveryStatsCollector:
             self._sources[name] = SourceStats(name=name)
         return self._sources[name]
 
+    def to_dict(self) -> Dict[str, Any]:
+        sources = [self._sources[k].to_dict() for k in sorted(self._sources.keys())]
+        by_status: Dict[str, int] = {}
+        for s in sources:
+            by_status[s["status"]] = by_status.get(s["status"], 0) + 1
+        return {
+            "sources": sources,
+            "by_status": by_status,
+            "total_sources": len(sources),
+            "successful": by_status.get("SUCCESS", 0),
+            "blocked": by_status.get("BLOCKED", 0),
+            "disabled": by_status.get("DISABLED", 0),
+            "failed": by_status.get("FAILED", 0),
+        }
+
+    def coverage_lines(self) -> List[str]:
+        """Short operator-facing coverage summary."""
+        data = self.to_dict()
+        lines = [
+            f"Sources: {data['total_sources']} "
+            f"(ok={data['successful']}, blocked={data['blocked']}, "
+            f"disabled={data['disabled']}, failed={data['failed']})"
+        ]
+        for s in data["sources"]:
+            if s["status"] in ("BLOCKED", "FAILED"):
+                detail = s.get("blocked_reason") or s.get("error") or ""
+                lines.append(f"  ! {s['name']}: {s['status']} {detail[:60]}")
+            elif s["status"] == "DISABLED":
+                lines.append(f"  - {s['name']}: skipped ({(s.get('error') or '')[:50]})")
+        return lines
+
     def record_success(self, name: str, count: int, queries_run: int = 1) -> None:
         stat = self.get(name)
         stat.mark_success(count)
@@ -49,9 +78,6 @@ class DiscoveryStatsCollector:
 
     def record_blocked(self, name: str, reason: str) -> None:
         self.get(name).mark_blocked(reason)
-
-    def record_failed(self, name: str, stage: str, error: str) -> None:
-        self.get(name).mark_failed(stage, error)
 
     def record_disabled(self, name: str, reason: str = "not configured") -> None:
         stat = self.get(name)
@@ -93,9 +119,7 @@ class DiscoveryStatsCollector:
         self,
         total_raw: int,
         after_dedup: int,
-        relevant_android: int,
-        relevant_backend: int,
-        relevant_hybrid: int,
+        profile_counts: dict[str, int],
         within_24h: int,
         top_count: int,
     ) -> str:
@@ -121,9 +145,7 @@ class DiscoveryStatsCollector:
             "-" * 44,
             f"Total raw jobs:        {total_raw}",
             f"After deduplication:   {after_dedup}",
-            f"Relevant Android:      {relevant_android}",
-            f"Relevant Backend:      {relevant_backend}",
-            f"Relevant Hybrid:       {relevant_hybrid}",
+            *(f"Relevant {name}: {count}" for name, count in profile_counts.items()),
             f"Jobs within 24h:       {within_24h}",
             f"Top jobs in report:    {top_count}",
             "=" * 44,

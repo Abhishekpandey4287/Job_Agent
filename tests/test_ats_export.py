@@ -1,4 +1,4 @@
-"""ATS jobs use score≥70 and a longer age window than board ≤24h gate."""
+"""ATS jobs follow the same date cutoff as other sources."""
 
 from datetime import datetime, timedelta
 
@@ -45,4 +45,21 @@ def test_ats_age_window_vs_board():
     assert not _is_expired(ats, 14)
 
     undated = _job(source="lever:z", date_posted=None, job_url="https://jobs.lever.co/z/abc")
-    assert _ats_fresh_enough(undated, 14)
+    assert not _ats_fresh_enough(undated, 14)
+
+
+def test_three_day_cutoff_across_sources():
+    from datetime import timezone
+
+    now = datetime(2026, 12, 30, 8)
+    cutoff = now - timedelta(hours=72)
+    for source in ("greenhouse:acme", "indeed"):
+        def expired(posted):
+            return _is_expired(_job(source=source, date_posted=posted), 3, now=now)
+
+        assert not expired(cutoff)
+        assert not expired(now - timedelta(hours=60))
+        assert expired(cutoff - timedelta(seconds=1))
+        assert expired(cutoff.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))))
+        assert expired(now + timedelta(seconds=1))
+        assert expired(None)

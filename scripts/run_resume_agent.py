@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""Resume Agent — standalone from job search.
-
-Generates tailored resumes + cover letters for today's top matches.
-Uses the same logic formerly inlined in run_full_search.py.
+"""Resume Agent CLI — thin adapter over job_agent.agents.ResumeAgent.
 
 Usage:
   .venv/bin/python3 scripts/run_resume_agent.py
   .venv/bin/python3 scripts/run_resume_agent.py --excel output/2026-09-04/android_backend_jobs_2026-09-04.xlsx
   .venv/bin/python3 scripts/run_resume_agent.py --snapshot output/2026-09-04/top_matches.json
-  .venv/bin/python3 scripts/run_resume_agent.py --yes   # skip confirmation prompt
+  .venv/bin/python3 scripts/run_resume_agent.py --yes
 """
 
 from __future__ import annotations
@@ -23,7 +20,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 os.chdir(PROJECT_ROOT)
 sys.path.insert(0, str(PROJECT_ROOT))
 
-# TinyTeX / MacTeX pdfLaTeX for the locked Backend template
 _tex_bins = [
     Path.home() / "Library/TinyTeX/bin/universal-darwin",
     Path("/Library/TeX/texbin"),
@@ -34,15 +30,15 @@ for _bin in _tex_bins:
         os.environ["PATH"] = f"{_bin}{os.pathsep}{_path}"
         _path = os.environ["PATH"]
 
-
 VENV_PYTHON = PROJECT_ROOT / ".venv" / "bin" / "python3"
 if VENV_PYTHON.exists() and Path(sys.executable).resolve() != VENV_PYTHON.resolve():
     os.execv(str(VENV_PYTHON), [str(VENV_PYTHON), *sys.argv])
 
-from job_agent.logging_config import setup_logging  # noqa: E402
+from job_agent.agents.contracts import AgentRequest  # noqa: E402
+from job_agent.agents.factory import create_agent  # noqa: E402
 from job_agent.config import get_settings  # noqa: E402
+from job_agent.logging_config import setup_logging  # noqa: E402
 from job_agent.resume.resume_agent import (  # noqa: E402
-    generate_resumes_from_snapshot,
     resolve_excel_for_day,
     resolve_matches_snapshot,
 )
@@ -93,7 +89,27 @@ def main() -> None:
         return
 
     print("\nStarting Resume Agent...\n")
-    asyncio.run(generate_resumes_from_snapshot(snapshot))
+    excel_path: Path | None = None
+    if args.excel:
+        excel_path = Path(args.excel).expanduser().resolve()
+    else:
+        try:
+            excel_path = resolve_excel_for_day(snapshot.parent)
+        except FileNotFoundError:
+            excel_path = None
+    agent = create_agent("resume")
+    result = asyncio.run(
+        agent.run(
+            AgentRequest(
+                snapshot_path=snapshot,
+                excel_path=excel_path,
+                verbose=True,
+                auto_confirm=True,
+            )
+        )
+    )
+    if not result.success:
+        raise SystemExit(result.message or "Resume agent failed")
 
 
 if __name__ == "__main__":

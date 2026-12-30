@@ -1,6 +1,5 @@
 """Tests for JD-driven skill intelligence."""
 
-import pytest
 
 from job_agent.matching.scorer import MatchScorer
 from job_agent.matching.skill_intelligence import SkillAnalyzer

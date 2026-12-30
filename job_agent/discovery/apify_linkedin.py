@@ -17,6 +17,7 @@ import httpx
 from job_agent.config import get_settings
 from job_agent.discovery.base import JobSourceAdapter
 from job_agent.logging_config import get_logger
+from job_agent.discovery.freshness import parse_relative_date
 from job_agent.schemas import DateVerification, RawJob
 
 logger = get_logger(__name__)
@@ -333,13 +334,13 @@ class ApifyLinkedInJobsAdapter(JobSourceAdapter):
                 continue
             try:
                 if "T" in val:
-                    return datetime.fromisoformat(val.replace("Z", "+00:00")).replace(tzinfo=None), DateVerification.VERIFIED
+                    return datetime.fromisoformat(val.replace("Z", "+00:00")), DateVerification.VERIFIED
                 if len(val) >= 10 and val[4] == "-":
                     return datetime.fromisoformat(val[:10]), DateVerification.ESTIMATED
             except ValueError:
                 pass
-            low = val.lower()
-            if "hour" in low or "just" in low or "today" in low or "minute" in low:
-                return datetime.utcnow(), DateVerification.ESTIMATED
+            posted, verified = parse_relative_date(val)
+            if posted is not None:
+                return posted, verified
 
         return None, DateVerification.UNKNOWN

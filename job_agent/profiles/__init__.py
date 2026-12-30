@@ -1,15 +1,19 @@
 """Dynamic resume profile registry — auto-discovers folders under data/resume/profiles/.
 
 Folder naming (priority prefix optional but recommended):
-  profiles/1-Android/   → priority 1 (Excel rank prefers these when scores tie)
+  profiles/1-Android/   → priority 1 (highest; Excel rank prefers these when scores tie)
   profiles/2-Backend/   → priority 2
   profiles/flutter/     → priority 999 (unnumbered loads last)
 
-Search toggles live in .env:
-  PROFILE_BASED_SEARCH=false   skips every profile
-  PROFILE_ANDROID=false        skips that track
-  PROFILE_BACKEND=true         keeps that track
-A missing PROFILE_<ID> line stays on. Only an explicit false turns a profile off.
+Agent execution toggles live in .env:
+  PROFILE_BASED_AGENT=true     only enabled PROFILE_<ID> tracks run (all agents)
+  PROFILE_BASED_AGENT=false    every discovered profile runs; PROFILE_* flags ignored
+  PROFILE_ANDROID=true/false   per-profile switch (used only when master is true)
+  PROFILE_JAVA=true/false      …same for any folder id (Android, Java, Backend, …)
+
+With PROFILE_BASED_AGENT=true, missing or invalid profile flags stay off.
+
+PROFILE_BASED_SEARCH is accepted as a deprecated alias for PROFILE_BASED_AGENT.
 """
 
 from __future__ import annotations
@@ -19,7 +23,9 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from dotenv import dotenv_values
 
 from job_agent.config import get_settings
 from job_agent.logging_config import get_logger
@@ -31,9 +37,11 @@ logger = get_logger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_PROFILES_DIR = PROJECT_ROOT / "data" / "resume" / "profiles"
 
-# "1-Android", "2_Backend", "3 Backend"
-_PRIORITY_FOLDER_RE = re.compile(r"^(\d+)[-_\s]+(.+)$")
+# "1-Android", "2_Backend", "3 Backend"  OR  "Android-1", "Java_2"
+_PRIORITY_PREFIX_RE = re.compile(r"^(\d+)[-_\s]+(.+)$")
+_PRIORITY_SUFFIX_RE = re.compile(r"^(.+?)[-_\s]+(\d+)$")
 _FALSE_VALUES = {"0", "false", "no", "off"}
+_MASTER_FLAG_KEYS = ("PROFILE_BASED_AGENT", "PROFILE_BASED_SEARCH")
 
 
 def _as_bool(raw: str, default: bool = True) -> bool:
@@ -50,61 +58,70 @@ def _flag_key(name: str) -> str:
 def _env_file_values(path: Path) -> Dict[str, str]:
     if not path.exists():
         return {}
-    values: Dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, _, val = stripped.partition("=")
-        values[key.strip()] = val.strip().strip('"').strip("'")
-    return values
+    return {k: v for k, v in dotenv_values(path).items() if v is not None}
 
 
-def profile_search_flags(env_path: Path | None = None) -> tuple[bool, Dict[str, bool]]:
-    """Return (master switch, {profile key: enabled}) from env and .env.
+def profile_agent_flags(env_path: Path | None = None) -> tuple[bool, Dict[str, bool]]:
+    """Return (PROFILE_BASED_AGENT, {profile key: enabled}) from env and .env.
 
-    Process environment wins over the .env file. PROFILE_BASED_SEARCH is the
-    master switch. PROFILE_ANDROID / PROFILE_BACKEND (and any PROFILE_<ID>)
+    Process environment wins over the .env file.
+    PROFILE_BASED_AGENT (preferred) or PROFILE_BASED_SEARCH (legacy) is the master
+    switch. PROFILE_ANDROID / PROFILE_JAVA / PROFILE_BACKEND (and any PROFILE_<ID>)
     are per-profile switches. Keys are normalized the same way as folder ids.
     """
     file_vals = _env_file_values(env_path or (PROJECT_ROOT / ".env"))
     merged = dict(file_vals)
     for key, val in os.environ.items():
-        if key == "PROFILE_BASED_SEARCH" or key.startswith("PROFILE_"):
+        if key in _MASTER_FLAG_KEYS or key.startswith("PROFILE_"):
             merged[key] = val
 
-    master = _as_bool(merged.get("PROFILE_BASED_SEARCH", ""), default=True)
+    master_raw = merged.get("PROFILE_BASED_AGENT")
+    if master_raw is None or str(master_raw).strip() == "":
+        master_raw = merged.get("PROFILE_BASED_SEARCH", "")
+    master = _as_bool(str(master_raw or ""), default=True)
+
     flags: Dict[str, bool] = {}
     for key, val in merged.items():
-        if key == "PROFILE_BASED_SEARCH" or not key.startswith("PROFILE_"):
+        if key in _MASTER_FLAG_KEYS or not key.startswith("PROFILE_"):
             continue
         normalized = _flag_key(key[len("PROFILE_") :])
         if normalized:
-            flags[normalized] = _as_bool(val)
+            flags[normalized] = val.strip().lower() in {"true", "1", "yes", "on"}
     return master, flags
 
 
 def _profile_allowed(names: set[str], master: bool, flags: Dict[str, bool]) -> bool:
-    """A profile stays on unless the master switch or its own flag is false."""
+    """Decide whether a profile participates in agent execution.
+
+    PROFILE_BASED_AGENT=false → every profile is allowed (individual flags ignored).
+    PROFILE_BASED_AGENT=true  → honor PROFILE_<ID>; missing flag defaults to off.
+    """
     if not master:
-        return False
+        return True
     normalized = {_flag_key(name) for name in names if name}
-    for key, enabled in flags.items():
-        if key in normalized:
-            return enabled
-    return True
+    selected = normalized.intersection(flags)
+    return bool(selected) and all(flags[key] for key in selected)
 
 
 def parse_profile_folder_name(folder_name: str) -> Tuple[int, str, str]:
-    """Return (priority, canonical_id, display_label_guess) from a folder name."""
+    """Return (priority, canonical_id, display_label_guess) from a folder name.
+
+    Accepts both ``1-Android`` / ``2-Backend`` and ``Android-1`` / ``Java-2``.
+    Lower priority number = higher execution preference.
+    """
     name = (folder_name or "").strip()
-    m = _PRIORITY_FOLDER_RE.match(name)
+    m = _PRIORITY_PREFIX_RE.match(name)
     if m:
         priority = int(m.group(1))
         rest = m.group(2).strip()
     else:
-        priority = 999
-        rest = name
+        m = _PRIORITY_SUFFIX_RE.match(name)
+        if m:
+            rest = m.group(1).strip()
+            priority = int(m.group(2))
+        else:
+            priority = 999
+            rest = name
     label_guess = rest.replace("_", " ").replace("-", " ").strip() or name
     # Title-case multi-word; keep simple ids lower for canonical form
     canonical = re.sub(r"[^a-z0-9]+", "-", label_guess.lower()).strip("-") or name.lower()
@@ -113,6 +130,8 @@ def parse_profile_folder_name(folder_name: str) -> Tuple[int, str, str]:
         display = "Android"
     elif display.lower() == "backend":
         display = "Backend"
+    elif display.lower() == "java":
+        display = "Java"
     return priority, canonical, display or name
 
 
@@ -133,7 +152,7 @@ class ResumeProfile:
     def role_track_label(self) -> str:
         """Legacy RoleTrack-compatible label for Excel / snapshot."""
         upper = self.id.upper()
-        if upper in ("ANDROID", "BACKEND", "HYBRID"):
+        if upper in ("ANDROID", "BACKEND", "HYBRID", "JAVA"):
             return upper
         return upper
 
@@ -141,6 +160,19 @@ class ResumeProfile:
     def output_folder_name(self) -> str:
         """Folder used under output/.../resumes/ — e.g. 1-Android."""
         return f"{self.priority}-{self.label}"
+
+    def name_keys(self) -> set[str]:
+        """All normalized identifiers this profile answers to."""
+        keys = {
+            _flag_key(self.id),
+            _flag_key(self.label),
+            _flag_key(self.role_track_label),
+            _flag_key(self.path.name),
+            _flag_key(self.output_folder_name),
+        }
+        for alias in self.aliases:
+            keys.add(_flag_key(alias))
+        return {k for k in keys if k}
 
 
 def _legacy_fallback_profiles() -> List[ResumeProfile]:
@@ -228,7 +260,7 @@ def load_profiles(
     profiles_dir: Path | None = None,
     active: Optional[List[str]] = None,
     *,
-    respect_search_flags: bool = True,
+    respect_agent_flags: bool = True,
 ) -> List[ResumeProfile]:
     """Discover every profile folder under data/resume/profiles/.
 
@@ -236,27 +268,28 @@ def load_profiles(
     auto-generated from the .tex when missing). No code changes needed to add
     flutter/, devops/, etc.
 
-    PROFILE_BASED_SEARCH=false skips every profile. PROFILE_<ID>=false skips
-    that track (PROFILE_ANDROID, PROFILE_BACKEND). A missing line stays on.
+    When respect_agent_flags is True (default):
+      PROFILE_BASED_AGENT=true  → only profiles with PROFILE_<ID> enabled
+      PROFILE_BASED_AGENT=false → every discovered profile (individual flags ignored)
 
-    Pass respect_search_flags=False for resume generation so disabled search
-    tracks still contribute their master.tex / master_resume.json templates.
+    Pass respect_agent_flags=False to load every folder regardless of .env
+    (tests / admin tooling).
+
+    Profiles are always returned sorted by priority ascending (1 before 2).
     """
     settings = get_settings()
     root = profiles_dir or Path(getattr(settings, "resume_profiles_dir", "") or DEFAULT_PROFILES_DIR)
     if not root.is_absolute():
         root = PROJECT_ROOT / root
 
-    master_on, profile_flags = profile_search_flags()
-    if respect_search_flags and not master_on and active is None:
-        logger.info("profile_based_search_disabled")
-        return []
+    master_on, profile_flags = profile_agent_flags()
+    if respect_agent_flags and not master_on:
+        logger.info(
+            "profile_based_agent_disabled",
+            hint="Loading all profiles; PROFILE_* flags ignored",
+        )
 
     active_set = {a.strip().lower() for a in (active or []) if a.strip()}
-    if not active_set:
-        raw = (getattr(settings, "active_profiles", "") or "").strip()
-        if raw:
-            active_set = {a.strip().lower() for a in raw.split(",") if a.strip()}
 
     found: List[ResumeProfile] = []
     skipped_by_env = False
@@ -267,7 +300,7 @@ def load_profiles(
 
             folder_priority, folder_id, folder_label = parse_profile_folder_name(child.name)
 
-            # active_profiles may list "android", "1-android", or "1-Android"
+            # Explicit callers may list "android", "1-android", or "1-Android"
             names = {
                 child.name.lower(),
                 folder_id,
@@ -276,15 +309,6 @@ def load_profiles(
             }
             if active_set and not (names & active_set):
                 continue
-            if (
-                respect_search_flags
-                and active is None
-                and not _profile_allowed(names, master_on, profile_flags)
-            ):
-                skipped_by_env = True
-                logger.info("profile_search_disabled", profile=child.name, id=folder_id)
-                continue
-
             json_path = _ensure_profile_json(child, settings)
             if not json_path:
                 continue
@@ -293,9 +317,39 @@ def load_profiles(
             meta_path = child / "profile.json"
             if meta_path.exists():
                 try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        meta = parsed
                 except Exception as e:
                     logger.warning("profile_meta_invalid", profile=child.name, error=str(e))
+
+            else:
+                from job_agent.profiles.query_generator import default_title_hints
+
+                meta = {
+                    "id": folder_id,
+                    "label": folder_label,
+                    "priority": folder_priority,
+                    "aliases": [],
+                    "title_hints": default_title_hints(folder_id, folder_label),
+                }
+                try:
+                    with meta_path.open("x", encoding="utf-8") as f:
+                        json.dump(meta, f, indent=2, ensure_ascii=False)
+                        f.write("\n")
+                except FileExistsError:
+                    pass
+                except OSError as e:
+                    logger.warning("profile_meta_write_failed", profile=child.name, error=str(e))
+
+            names.add(str(meta.get("id") or folder_id))
+            if (
+                respect_agent_flags
+                and not _profile_allowed(names, master_on, profile_flags)
+            ):
+                skipped_by_env = True
+                logger.info("profile_agent_disabled", profile=child.name, id=folder_id)
+                continue
 
             tex = child / "master.tex"
             if not tex.exists():
@@ -303,7 +357,10 @@ def load_profiles(
                 legacy = PROJECT_ROOT / f"data/resume/master_{folder_id}.tex"
                 if not legacy.exists():
                     legacy = PROJECT_ROOT / f"data/resume/master_{child.name}.tex"
-                tex = legacy if legacy.exists() else Path(settings.master_resume_tex)
+                if legacy.exists():
+                    tex = legacy
+                elif folder_id == "android":
+                    tex = Path(settings.master_resume_tex)
 
             try:
                 resume = ResumeParser(json_path=str(json_path)).load()
@@ -313,7 +370,8 @@ def load_profiles(
 
             pid = str(meta.get("id") or folder_id).strip().lower() or folder_id
             try:
-                priority = int(meta.get("priority", folder_priority))
+                numbered = _PRIORITY_PREFIX_RE.match(child.name) or _PRIORITY_SUFFIX_RE.match(child.name)
+                priority = folder_priority if numbered else int(meta.get("priority", folder_priority))
             except (TypeError, ValueError):
                 priority = folder_priority
 
@@ -330,11 +388,19 @@ def load_profiles(
                 )
             )
 
-    if not found and not skipped_by_env:
+    if not found and not skipped_by_env and profiles_dir is None and active is None:
         logger.warning("profiles_dir_empty_using_legacy", path=str(root))
         found = _legacy_fallback_profiles()
+        if respect_agent_flags and found:
+            filtered: List[ResumeProfile] = []
+            for p in found:
+                if _profile_allowed(p.name_keys() | {p.id, p.label.lower()}, master_on, profile_flags):
+                    filtered.append(p)
+                else:
+                    skipped_by_env = True
+            found = filtered
     elif not found and skipped_by_env:
-        logger.info("no_profiles_enabled_for_search")
+        logger.info("no_profiles_enabled_for_agents")
 
     # Lower number = higher priority (1 before 2); stable by id
     found.sort(key=lambda p: (p.priority, p.id))
@@ -344,6 +410,7 @@ def load_profiles(
         count=len(found),
         ids=[p.id for p in found],
         priorities={p.id: p.priority for p in found},
+        profile_based_agent=master_on if respect_agent_flags else None,
     )
     return found
 
@@ -368,10 +435,41 @@ def resolve_profile(
         return None
     if lower in by_id:
         return by_id[lower]
-    # Legacy "Android" / "Backend" / "Flutter" labels
+    # Legacy "Android" / "Backend" / "Flutter" / "Java" labels
     for p in profiles:
         if p.label.lower() == lower or lower in {a.lower() for a in p.aliases}:
             return p
         if p.id == lower:
             return p
+        if _flag_key(key) in p.name_keys():
+            return p
     return None
+
+
+def role_allowed_by_profiles(
+    role: str | None,
+    profiles: Sequence[ResumeProfile],
+) -> bool:
+    """True when a job's role/category belongs to one of the active profiles.
+
+    Hybrid / empty roles stay allowed whenever any profile is loaded so
+    re-scoring can pick the best enabled track.
+    """
+    if not profiles:
+        return False
+    text = (role or "").strip()
+    if not text or text.upper() in {"HYBRID", "UNKNOWN", "DEFAULT"}:
+        return True
+    return resolve_profile(list(profiles), resume_used=text) is not None
+
+
+def filter_by_active_profiles(
+    items: Sequence,
+    profiles: Sequence[ResumeProfile],
+    *,
+    role_getter,
+) -> list:
+    """Keep only items whose role maps to an active (priority-sorted) profile set."""
+    if not profiles:
+        return []
+    return [item for item in items if role_allowed_by_profiles(role_getter(item), profiles)]

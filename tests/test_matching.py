@@ -3,7 +3,7 @@
 import pytest
 
 from job_agent.matching.scorer import MatchScorer
-from job_agent.schemas import DateVerification, NormalizedJob, RawJob
+from job_agent.schemas import RawJob
 from job_agent.normalization.filters import normalize_job
 
 

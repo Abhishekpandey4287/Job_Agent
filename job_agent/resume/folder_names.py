@@ -4,6 +4,7 @@ import re
 from typing import Dict, Set
 
 ROLE_LABELS = {
+    "AI": "AI",
     "ANDROID": "Android",
     "BACKEND": "Backend",
     "HYBRID": "Hybrid",

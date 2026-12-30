@@ -129,3 +129,55 @@ class NotificationService:
 
         body = "\n".join(lines)
         return await self.channel.send(subject, body)
+
+    async def notify_agent_results(self, results: list) -> bool:
+        """Notify from agent orchestrator results (discovery / resume / referral)."""
+        if not self.enabled:
+            return False
+
+        discovery = next((r for r in results if getattr(r, "agent_id", "") == "discovery"), None)
+        resume = next((r for r in results if getattr(r, "agent_id", "") == "resume"), None)
+        referral = next((r for r in results if getattr(r, "agent_id", "") == "referral"), None)
+
+        day = ""
+        if discovery and isinstance(getattr(discovery, "metrics", None), dict):
+            day = str(discovery.metrics.get("day") or "")
+        subject = f"Job Search Report — {day or 'today'}"
+
+        lines = ["Good morning!", ""]
+        if discovery:
+            m = discovery.metrics or {}
+            lines.append(
+                f"Discovery: {'ok' if discovery.success else 'FAILED'} — "
+                f"{m.get('top_count', 0)} jobs exported "
+                f"({m.get('strong_matches', 0)} strong)"
+            )
+            if m.get("browser_skipped"):
+                lines.append(
+                    f"⚠ Browser sources skipped: {m.get('browser_skip_reason', 'CDP/cloud unavailable')}"
+                )
+            for line in (m.get("coverage_lines") or [])[:8]:
+                lines.append(str(line))
+            excel = (discovery.artifacts or {}).get("excel")
+            if excel:
+                lines.append(f"Excel: {excel}")
+        if resume:
+            rm = resume.metrics or {}
+            lines.append(
+                f"Resume: {'ok' if resume.success else 'FAILED'} — "
+                f"{rm.get('resumes_generated', rm.get('generated', '?'))} tailored"
+            )
+        if referral:
+            fm = referral.metrics or {}
+            lines.append(
+                f"Referral: {'ok' if referral.success else 'FAILED'} — "
+                f"{fm.get('profiles', 0)} contacts"
+            )
+            if "hunter_remaining" in fm:
+                lines.append(
+                    f"Hunter budget remaining: {fm.get('hunter_remaining')} "
+                    f"(month={fm.get('hunter_remaining_month', '?')})"
+                )
+
+        body = "\n".join(lines)
+        return await self.channel.send(subject, body)

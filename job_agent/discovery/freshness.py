@@ -6,9 +6,10 @@ Freshness is established only from real timestamps. An undated job is
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import re
+from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Iterable, List, Sequence, Tuple
+from typing import List, Sequence
 
 from job_agent.schemas import DateVerification, NormalizedJob
 
@@ -22,7 +23,7 @@ class FreshnessBucket(str, Enum):
 
 def _as_naive_utc(dt: datetime) -> datetime:
     if dt.tzinfo is not None:
-        return dt.replace(tzinfo=None)
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
 
 
@@ -34,7 +35,7 @@ def classify_freshness(
     """Map a posting timestamp into a freshness bucket."""
     if date_posted is None:
         return FreshnessBucket.UNKNOWN
-    now = now or datetime.utcnow()
+    now = _as_naive_utc(now or datetime.utcnow())
     posted = _as_naive_utc(date_posted)
     age = now - posted
     if age < timedelta(0):
@@ -59,26 +60,10 @@ def is_fresh_enough(
     Unknown dates are rejected by default — inventing freshness is worse than
     exporting fewer than 40 rows.
     """
-    bucket = classify_freshness(job.date_posted, now=now)
-    if bucket == FreshnessBucket.UNKNOWN:
+    if job.date_posted is None:
         return allow_unknown
-    if bucket == FreshnessBucket.OLD:
-        return False
-    # Double-check against the configured window (in case it is tightened).
-    now = now or datetime.utcnow()
-    posted = _as_naive_utc(job.date_posted)  # type: ignore[arg-type]
-    return (now - posted) <= timedelta(hours=max_age_hours)
-
-
-def freshness_counts(
-    jobs: Iterable[NormalizedJob],
-    *,
-    now: datetime | None = None,
-) -> dict[str, int]:
-    counts = {b.value: 0 for b in FreshnessBucket}
-    for job in jobs:
-        counts[classify_freshness(job.date_posted, now=now).value] += 1
-    return counts
+    age = _as_naive_utc(now or datetime.utcnow()) - _as_naive_utc(job.date_posted)
+    return timedelta(0) <= age <= timedelta(hours=max_age_hours)
 
 
 def filter_fresh_jobs(
@@ -96,28 +81,16 @@ def filter_fresh_jobs(
     ]
 
 
-def freshness_rank_key(job: NormalizedJob, *, now: datetime | None = None) -> Tuple[int, float]:
-    """Sort key: freshest first. Lower tuple = better."""
-    bucket = classify_freshness(job.date_posted, now=now)
-    order = {
-        FreshnessBucket.H0_24: 0,
-        FreshnessBucket.H24_48: 1,
-        FreshnessBucket.UNKNOWN: 2,
-        FreshnessBucket.OLD: 3,
-    }[bucket]
-    if job.date_posted is None:
-        age_hours = 1e9
-    else:
-        now = now or datetime.utcnow()
-        age_hours = max(0.0, (now - _as_naive_utc(job.date_posted)).total_seconds() / 3600.0)
-    return (order, age_hours)
-
-
-def verification_prefer(job: NormalizedJob) -> int:
-    """Lower = better: verified dates beat estimated, unknown last."""
-    v = job.date_posted_verified
-    if v == DateVerification.VERIFIED:
-        return 0
-    if v == DateVerification.ESTIMATED:
-        return 1
-    return 2
+def parse_relative_date(text: str) -> tuple[datetime | None, DateVerification]:
+    """Estimate posting time from a portal's relative age label."""
+    text = text.lower().strip()
+    now = datetime.utcnow()
+    match = re.search(r"\b(\d+)\s*(minute|hour|day)s?\b", text)
+    if match:
+        delta = timedelta(**{match[2] + "s": int(match[1])})
+        return now - delta, DateVerification.ESTIMATED
+    if "just now" in text or "today" in text:
+        return now, DateVerification.ESTIMATED
+    if "yesterday" in text:
+        return now - timedelta(days=1), DateVerification.ESTIMATED
+    return None, DateVerification.UNKNOWN

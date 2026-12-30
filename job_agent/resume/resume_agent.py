@@ -17,9 +17,14 @@ from job_agent.config import get_settings
 from job_agent.database.repository import JobRepository
 from job_agent.export.excel_exporter import ExcelExporter
 from job_agent.logging_config import get_logger
-from job_agent.matching.dual_track import RoleTrack, score_job
+from job_agent.matching.dual_track import RoleTrack
 from job_agent.matching.multi_profile import score_job_multi
-from job_agent.profiles import load_profiles, resolve_profile
+from job_agent.profiles import (
+    filter_by_active_profiles,
+    load_profiles,
+    profile_agent_flags,
+    resolve_profile,
+)
 from job_agent.resume.folder_names import (
     basenames_for_company,
     company_folder_name,
@@ -31,7 +36,6 @@ from job_agent.resume.folder_names import (
     resume_file_basename,
 )
 from job_agent.resume.latex_generator import LatexGenerator
-from job_agent.resume.parser import ResumeParser
 from job_agent.schemas import ApplicationStatus, JobMatch
 
 logger = get_logger(__name__)
@@ -66,17 +70,13 @@ def save_matches_snapshot(
     return path
 
 
-def load_matches_snapshot(path: Path) -> list[tuple[JobMatch, RoleTrack, str]]:
+def load_matches_snapshot(path: Path) -> list[tuple[JobMatch, RoleTrack | str, str]]:
     raw = json.loads(path.read_text(encoding="utf-8"))
-    rows: list[tuple[JobMatch, RoleTrack, str]] = []
+    rows: list[tuple[JobMatch, RoleTrack | str, str]] = []
     for item in raw:
         match = JobMatch.model_validate(item["match"])
-        track_raw = item.get("role_track", "ANDROID")
-        try:
-            track = RoleTrack(track_raw)
-        except ValueError:
-            track = RoleTrack.ANDROID
-        resume_used = item.get("resume_used", "Android")
+        resume_used = item.get("resume_used") or item.get("role_track") or "Android"
+        track = _parse_role_track(item.get("role_track") or resume_used)
         rows.append((match, track, resume_used))
     return rows
 
@@ -104,13 +104,12 @@ def resolve_latest_excel() -> Path:
     return matches[0]
 
 
-def _parse_role_track(label: str) -> RoleTrack:
-    u = (label or "").strip().upper()
-    if "BACKEND" in u:
-        return RoleTrack.BACKEND
-    if "HYBRID" in u:
-        return RoleTrack.HYBRID
-    return RoleTrack.ANDROID
+def _parse_role_track(label: str) -> RoleTrack | str:
+    key = label.strip().upper()
+    try:
+        return RoleTrack(key)
+    except ValueError:
+        return key
 
 
 def _parse_match_category(label: str):
@@ -172,7 +171,7 @@ def build_snapshot_from_excel(excel: Path) -> Path:
         return val
 
     repo = JobRepository()
-    rows: list[tuple[JobMatch, RoleTrack, str]] = []
+    rows: list[tuple[JobMatch, RoleTrack | str, str]] = []
 
     for row_i in range(2, ws.max_row + 1):
         company = str(cell(row_i, "Company") or "").strip()
@@ -183,8 +182,9 @@ def build_snapshot_from_excel(excel: Path) -> Path:
         url = link(row_i, "Direct Application Link")
         source = str(cell(row_i, "Job Source") or "excel").strip() or "excel"
         location = str(cell(row_i, "Location") or "").strip()
-        resume_used = str(cell(row_i, "Resume Used") or "Android").strip() or "Android"
-        role_track = _parse_role_track(str(cell(row_i, "Role Category") or ""))
+        category = str(cell(row_i, "Role Category") or "").strip()
+        resume_used = str(cell(row_i, "Resume Used") or category or "Android").strip()
+        role_track = _parse_role_track(category or resume_used)
         try:
             score = float(cell(row_i, "Match Score") or 0)
         except (TypeError, ValueError):
@@ -316,58 +316,38 @@ async def generate_resumes_from_snapshot(
     out_dir = snapshot.parent
     excel = excel_path or resolve_excel_for_day(out_dir)
 
-    # Search flags (PROFILE_ANDROID=false etc.) must not hide master templates —
-    # resume generation still needs every profile's tex/json.
-    profiles = load_profiles(respect_search_flags=False)
-    android_resume = None
-    backend_resume = None
-    for p in profiles:
-        if p.id == "android":
-            android_resume = p.resume
-        elif p.id == "backend":
-            backend_resume = p.resume
-    if android_resume is None:
-        legacy_android = PROJECT_ROOT / "data/resume/master_resume.json"
-        if legacy_android.exists():
-            android_resume = ResumeParser(json_path=str(legacy_android)).load()
-    if backend_resume is None:
-        legacy_backend = PROJECT_ROOT / "data/resume/master_backend.json"
-        if legacy_backend.exists():
-            backend_resume = ResumeParser(json_path=str(legacy_backend)).load()
-    if android_resume is None and profiles:
-        android_resume = profiles[0].resume
-    if backend_resume is None and profiles:
-        backend_resume = profiles[-1].resume
-    if android_resume is None or backend_resume is None:
+    # Respect PROFILE_BASED_AGENT + PROFILE_<ID> the same way discovery does.
+    profiles = load_profiles()
+    master_on, _ = profile_agent_flags()
+    if not profiles:
         raise FileNotFoundError(
-            "No resume profiles found under data/resume/profiles/. "
-            "Add at least one profile folder with master_resume.json or master.tex."
+            "No active resume profiles under data/resume/profiles/. "
+            "With PROFILE_BASED_AGENT=true, enable PROFILE_<ID>=true in .env "
+            "(or set PROFILE_BASED_AGENT=false to use every profile)."
+        )
+
+    before = len(top)
+    top = filter_by_active_profiles(
+        top,
+        profiles,
+        role_getter=lambda row: row[2] or (
+            row[1].value if hasattr(row[1], "value") else str(row[1])
+        ),
+    )
+    if before and len(top) < before:
+        print(
+            f"  Profile filter: {len(top)}/{before} matches kept "
+            f"(PROFILE_BASED_AGENT={str(master_on).lower()}, "
+            f"profiles={[p.id for p in profiles]})"
         )
 
     def _resolve_for_job(resume_used: str, match: JobMatch):
-        """Pick profile master resume + master.tex from role / company match.
-
-        Android role → profiles/*/android master.tex
-        Backend role → backend master.tex
-        Flutter role → flutter master.tex (when folder exists)
-        Hybrid / unknown → re-score against all loaded profiles.
-        """
         resolved = resolve_profile(profiles, resume_used=resume_used)
         if resolved is None:
             multi = score_job_multi(match.job, profiles)
             if multi:
-                _, _, best_used = multi
-                resolved = resolve_profile(profiles, resume_used=best_used)
-        if resolved is None and profiles:
-            # Last resort: prefer android, else first by priority
-            resolved = resolve_profile(profiles, resume_used="Android") or profiles[0]
-        if resolved is None:
-            return (
-                android_resume,
-                PROJECT_ROOT / "data/resume/master_android.tex",
-                "Android",
-                None,
-            )
+                resolved = resolve_profile(profiles, resume_used=multi[2])
+        resolved = resolved or profiles[0]
         return resolved.resume, resolved.tex_path, resolved.label, resolved
 
     llm = LLMService()
@@ -402,20 +382,13 @@ async def generate_resumes_from_snapshot(
         ]
         n = await enrich_job_descriptions(enrichable, max_jobs=len(enrichable))
         print(f"  JD enriched: {n}/{len(enrichable)}")
-        rescored: list[tuple[JobMatch, RoleTrack, str]] = []
+        rescored: list[tuple[JobMatch, RoleTrack | str, str]] = []
         for match, role_track, resume_used in top:
             if len((match.job.description or "").strip()) >= 80:
                 multi = score_job_multi(match.job, profiles)
                 if multi:
                     match, track_label, resume_used = multi
-                    try:
-                        role_track = RoleTrack(track_label)
-                    except Exception:
-                        pass
-                else:
-                    match, role_track, resume_used = score_job(
-                        match.job, android_resume, backend_resume
-                    )
+                    role_track = _parse_role_track(track_label)
             rescored.append((match, role_track, resume_used))
         top = rescored
         save_matches_snapshot(out_dir, top)
@@ -487,6 +460,10 @@ async def generate_resumes_from_snapshot(
         generated_one = False
         if m.match_score >= settings.resume_generation_threshold:
             master, tex_master, used, resolved = _resolve_for_job(resume_used, m)
+            if not tex_master.is_file():
+                logger.warning("profile_tex_missing", wanted=str(tex_master), profile=used)
+                row = (m, format_role_label(resolved.role_track_label), used)
+                return row, ("", "", ""), m.match_score >= 80, False
             token = llm.pin(provider) if provider else None
             if provider:
                 print(f"  [{provider}] {m.job.company} — {m.job.title}")
@@ -513,19 +490,6 @@ async def generate_resumes_from_snapshot(
                     ),
                 )
                 latex.master_path = Path(tex_master)
-                if not latex.master_path.exists():
-                    fallback_tex = (
-                        resolved.tex_path if resolved and resolved.tex_path.exists()
-                        else PROJECT_ROOT / "data/resume/master_android.tex"
-                    )
-                    logger.warning(
-                        "profile_tex_missing",
-                        wanted=str(tex_master),
-                        fallback=str(fallback_tex),
-                        profile=used,
-                    )
-                    latex.master_path = fallback_tex
-
                 tex_path_obj, pdf_path_obj = latex.generate(
                     tailored, m.job.company, m.job.title, company_dir,
                     contact=master, match=m,
